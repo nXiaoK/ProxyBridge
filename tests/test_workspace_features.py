@@ -48,6 +48,72 @@ class WorkspaceFeatureTests(unittest.TestCase):
         with mock.patch.object(app, "mark_sync_local_change"):
             return app.import_subscription({"name": "Example", "url": "https://example.com/sub", "raw": self.raw, **values}, fetch_metadata=metadata)
 
+    def test_last_session_groups_manual_starts_and_reopens_only_stopped_nodes(self) -> None:
+        self.imported()
+        state = app.load_state()
+        hk, sg, ph = (node["id"] for node in state["nodes"])
+
+        def run(node_id: str, port: int, status: str = "running") -> dict:
+            with app.STATE_LOCK:
+                current = app.load_state()
+                current["bridges"] = [item for item in current["bridges"] if item["node_id"] != node_id]
+                bridge = {"id": f"bridge-{node_id}", "node_id": node_id, "node_name": node_id, "port": port,
+                          "status": status}
+                current["bridges"].append(bridge)
+                app.save_state(current)
+            return bridge
+
+        def session_nodes() -> list[str]:
+            return [item["node_id"] for item in app.load_state()["last_session"]["items"]]
+
+        # 从没有代理在运行开始陆续开启的节点属于同一组。
+        app.record_last_session_start(run(hk, 21001))
+        app.record_last_session_start(run(sg, 21002), "xray")
+        self.assertEqual(session_nodes(), [hk, sg])
+        # 仍有其他代理在运行时单独停止的节点移出记录；停掉最后一个时保留。
+        run(sg, 21002, "stopped")
+        app.forget_last_session_node(f"bridge-{sg}")
+        self.assertEqual(session_nodes(), [hk])
+        app.record_last_session_start(run(sg, 21002), "xray")
+        run(sg, 21002, "stopped")
+        run(hk, 21001, "stopped")
+        app.forget_last_session_node(f"bridge-{hk}")
+        self.assertEqual(session_nodes(), [hk, sg])
+        # 全部停止后再开启别的节点，开始新的一组。
+        app.record_last_session_start(run(ph, 21003))
+        self.assertEqual(session_nodes(), [ph])
+        app.record_last_session_start(run(hk, 21001))
+        run(hk, 21001, "stopped")
+
+        with app.STATE_LOCK:
+            current = app.load_state()
+            current["last_session"]["items"].append({"node_id": "deleted-node", "node_name": "gone", "port": 21009})
+            app.save_state(current)
+        payload = app.last_session_payload(app.load_state())
+        self.assertEqual(
+            [(item["node_id"], item["exists"], item["running"]) for item in payload["items"]],
+            [(ph, True, True), (hk, True, False), ("deleted-node", False, False)],
+        )
+
+        calls: list[dict] = []
+
+        def fake_start(request: dict) -> dict:
+            calls.append(dict(request))
+            if request.get("port"):
+                raise RuntimeError("端口已被占用")
+            return {"id": "new", "node_id": request["node_id"], "node_name": "HK-fast", "socks_url": "socks5://x"}
+
+        # 只启动已停止且仍存在的节点；上次的端口不可用时改为自动分配端口。
+        with mock.patch.object(app, "start_bridge", side_effect=fake_start):
+            result = app.start_last_session()
+        self.assertEqual(calls, [{"node_id": hk, "core": "auto", "port": 21001}, {"node_id": hk, "core": "auto"}])
+        self.assertEqual((len(result["started"]), result["skipped"], result["missing"], result["failed"]), (1, 1, 1, []))
+
+        with mock.patch.object(app, "start_bridge", side_effect=RuntimeError("核心启动失败")):
+            failed = app.start_last_session()
+        self.assertFalse(failed["ok"])
+        self.assertEqual([item["node_id"] for item in failed["failed"]], [hk])
+
     def test_regions_include_flags_chinese_contiguous_and_no_substring_code(self) -> None:
         for name, expected in [("PH-01", "菲律宾"), ("🇮🇩01", "印度尼西亚"), ("香港01", "香港"),
                                ("India Mumbai", "印度"), ("BR12", "巴西"), ("status", "未分类")]:

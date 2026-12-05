@@ -2952,6 +2952,8 @@ def empty_state() -> dict[str, Any]:
         "tests": {},
         "test_history": {},
         "request_logs": [],
+        # 上次开启的节点，供「开启上次的节点」一键恢复。
+        "last_session": {"updated_at": 0, "items": []},
         "settings": {
             "allow_lan": False,
             "lan_security": normalize_lan_security({}),
@@ -3007,6 +3009,7 @@ def _normalize_loaded_state(state: Any, *, reset_running: bool = False) -> dict[
     health = state["settings"].get("health")
     state["settings"]["health"] = {"auto_switch": isinstance(health, dict) and health.get("auto_switch") is True}
     state["settings"]["updates"] = normalize_update_settings(state["settings"].get("updates"))
+    state["last_session"] = normalize_last_session(state.get("last_session"))
     for node in state["nodes"]:
         normalize_node_core_settings(node)
         node["favorite"] = node.get("favorite") is True
@@ -5073,6 +5076,7 @@ def _status_payload(
                 or node.get(webdav_sync.LOCAL_BROWSER_NODE_MARKER) is not True
             ],
             "bridges": bridges,
+            "last_session": last_session_payload(state),
             "tests": public_test_results(state),
             "health_settings": dict(state["settings"]["health"]),
             "regions": [{"code": code, "name": item[0]} for code, item in REGION_CATALOG.items()],
@@ -10810,6 +10814,143 @@ def release_persisted_bridge_traffic(traffic_by_bridge: dict[str, dict[str, int]
         pop_bridge_traffic_if_matches(bridge_id, traffic)
 
 
+# 「上次开启的节点」最多记住的节点数；超出时丢弃最早开启的。
+LAST_SESSION_MAX_ITEMS = 50
+
+
+def normalize_last_session(value: Any) -> dict[str, Any]:
+    """规范化「上次开启的节点」记录：按节点去重，只保留节点 ID、名称、端口与核心。"""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_items = value.get("items") if isinstance(value, dict) else None
+    for raw in raw_items if isinstance(raw_items, list) else []:
+        node_id = str(raw.get("node_id") or "") if isinstance(raw, dict) else ""
+        if not node_id or node_id in seen:
+            continue
+        seen.add(node_id)
+        port = safe_int(raw.get("port"), 0)
+        core = str(raw.get("core") or "auto")
+        items.append(
+            {
+                "node_id": node_id,
+                "node_name": str(raw.get("node_name") or "")[:200],
+                "port": port if 1 <= port <= 65535 else 0,
+                "core": core if core in {"auto", "sing-box", "xray"} else "auto",
+            }
+        )
+    return {
+        "updated_at": safe_int(value.get("updated_at"), 0) if isinstance(value, dict) else 0,
+        "items": items[-LAST_SESSION_MAX_ITEMS:],
+    }
+
+
+def record_last_session_start(bridge: dict[str, Any], requested_core: str = "auto") -> None:
+    """记录用户手动开启的节点。
+
+    一组「上次开启的节点」指从没有任何代理在运行起陆续开启的节点：开启时若没有其他
+    代理在运行，就开始新的一组；否则并入当前这一组。停止代理不会改动记录。
+    """
+    node_id = str(bridge.get("node_id") or "")
+    if not node_id:
+        return
+    with STATE_LOCK:
+        state = load_state()
+        session = normalize_last_session(state.get("last_session"))
+        others_running = any(
+            item.get("status") in ACTIVE_BRIDGE_STATUSES and str(item.get("node_id") or "") != node_id
+            for item in state.get("bridges", [])
+        )
+        items = [item for item in session["items"] if item["node_id"] != node_id] if others_running else []
+        items.append(
+            {
+                "node_id": node_id,
+                "node_name": str(bridge.get("node_name") or ""),
+                "port": safe_int(bridge.get("port"), 0),
+                # 记住用户当时选的核心（auto 表示仍按节点偏好），而不是回退后实际使用的核心。
+                "core": requested_core,
+            }
+        )
+        state["last_session"] = normalize_last_session({"updated_at": now_ts(), "items": items})
+        save_state(state)
+
+
+def forget_last_session_node(bridge_id: str) -> None:
+    """用户单独停止某个代理且仍有其他代理在运行时，把它移出记录；停掉最后一个或「全部停止」时保留整组。"""
+    with STATE_LOCK:
+        state = load_state()
+        node_id = next(
+            (str(item.get("node_id") or "") for item in state.get("bridges", []) if item.get("id") == bridge_id),
+            "",
+        )
+        others_running = any(
+            item.get("status") in ACTIVE_BRIDGE_STATUSES and item.get("id") != bridge_id
+            for item in state.get("bridges", [])
+        )
+        session = normalize_last_session(state.get("last_session"))
+        items = [item for item in session["items"] if item["node_id"] != node_id]
+        if not node_id or not others_running or len(items) == len(session["items"]):
+            return
+        state["last_session"] = {"updated_at": now_ts(), "items": items}
+        save_state(state)
+
+
+def last_session_payload(state: dict[str, Any]) -> dict[str, Any]:
+    """状态接口用：标出每个记录的节点是否仍存在、是否已在运行。"""
+    session = normalize_last_session(state.get("last_session"))
+    nodes = {str(node.get("id") or ""): node for node in state.get("nodes", [])}
+    running = {
+        str(bridge.get("node_id") or "")
+        for bridge in state.get("bridges", [])
+        if bridge.get("status") in ACTIVE_BRIDGE_STATUSES
+    }
+    items = []
+    for item in session["items"]:
+        node = nodes.get(item["node_id"])
+        items.append(
+            {
+                **item,
+                "node_name": str(node.get("name") or item["node_name"]) if node else item["node_name"],
+                "exists": node is not None,
+                "running": item["node_id"] in running,
+            }
+        )
+    return {"updated_at": session["updated_at"], "items": items}
+
+
+def start_last_session() -> dict[str, Any]:
+    """一键开启上次开启的节点：已在运行的跳过，已被删除的节点忽略，单个失败不影响其余节点。"""
+    with STATE_LOCK:
+        pending = last_session_payload(load_state())["items"]
+    if not pending:
+        raise ValueError("还没有开启过节点的记录")
+    started: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    skipped = missing = 0
+    for item in pending:
+        if not item["exists"]:
+            missing += 1
+            continue
+        if item["running"]:
+            skipped += 1
+            continue
+        payload: dict[str, Any] = {"node_id": item["node_id"], "core": item["core"]}
+        try:
+            try:
+                # 优先沿用上次的端口，方便已按该端口配置的客户端；端口不可用时改为自动分配。
+                bridge = start_bridge({**payload, "port": item["port"]} if item["port"] else payload)
+            except Exception:
+                if not item["port"] or SHUTTING_DOWN.is_set():
+                    raise
+                bridge = start_bridge(payload)
+        except Exception as exc:
+            failed.append({"node_id": item["node_id"], "node_name": item["node_name"], "error": str(exc)[:300]})
+            log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{exc}", level="error", category="代理")
+            continue
+        started.append(bridge)
+        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
+    return {"ok": not failed, "started": started, "failed": failed, "skipped": skipped, "missing": missing}
+
+
 def restore_enabled_bridges() -> None:
     with STATE_LOCK:
         state = load_state()
@@ -14169,10 +14310,18 @@ class AppHandler(BaseHTTPRequestHandler):
                 log_event("删除订阅", category="订阅")
             elif self.path == "/api/bridges/start":
                 result = start_bridge(payload)
+                requested_core = str(payload.get("core") or "auto")
+                record_last_session_start(
+                    result, requested_core if requested_core in {"sing-box", "xray"} else "auto"
+                )
                 log_event(f"启动本地代理:{result.get('node_name', '')} → {result.get('socks_url', '')}", category="代理")
                 json_response(self, result)
+            elif self.path == "/api/bridges/start-last":
+                json_response(self, start_last_session())
             elif self.path == "/api/bridges/stop":
-                json_response(self, stop_bridge(str(payload.get("id") or "")))
+                result = stop_bridge(str(payload.get("id") or ""))
+                forget_last_session_node(str(payload.get("id") or ""))
+                json_response(self, result)
                 log_event("停止本地代理", category="代理")
             elif self.path == "/api/bridges/stop-all":
                 json_response(self, stop_all_bridges())

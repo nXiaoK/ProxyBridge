@@ -1685,6 +1685,11 @@ function runningBridges() {
   return appState.bridges.filter((bridge) => ["running", "starting"].includes(bridge.status));
 }
 
+// 上次开启的节点中，节点仍存在且当前没有在运行的那些（「开启上次的节点」实际会启动的）。
+function pendingLastSessionItems() {
+  return (appState.lastSession?.items || []).filter((item) => item.exists && !item.running);
+}
+
 function nodeById(nodeId) {
   return appState.nodes.find((node) => node.id === nodeId);
 }
@@ -1905,6 +1910,7 @@ function applyStatusSnapshot(status) {
   appState.nodes = status.nodes || [];
   appState.regions = Array.isArray(status.regions) ? status.regions : appState.regions;
   appState.bridges = status.bridges || [];
+  appState.lastSession = status.last_session || { updated_at: 0, items: [] };
   appState.tests = status.tests || {};
   appState.speedTest = status.speed_test || { settings: null, tasks: [] };
   appState.subscriptionSettings = status.subscription_settings || { allow_non_public_urls: false };
@@ -2781,6 +2787,14 @@ function renderBridges() {
   const count = $("#bridgesCount");
   if (count) count.textContent = `${bridges.length} 个运行中`;
   $("#stopAll").disabled = bridges.length === 0 && !appState.smartGateway?.running;
+  const pendingLast = pendingLastSessionItems();
+  const pendingLastNames = pendingLast.map((item) => item.node_name || "未命名节点");
+  const startLast = $("#startLast");
+  if (startLast) {
+    startLast.hidden = !pendingLast.length;
+    startLast.textContent = `开启上次的节点（${pendingLast.length}）`;
+    startLast.title = pendingLastNames.join("、");
+  }
 
   if (!bridges.length) {
     uiCore.patchKeyedHtml(list, `
@@ -2788,6 +2802,7 @@ function renderBridges() {
         <div class="status-orb idle">${icon("minus")}</div>
         <strong>暂无运行中的本地代理</strong>
         <span>在「节点」里启动一个节点后，它会在这里显示为一张独立的端口卡片。同一端口同时支持 SOCKS5、HTTP 代理和 HTTPS CONNECT。</span>
+        ${pendingLast.length ? `<button class="primary-button" type="button" data-action="start-last">开启上次的 ${pendingLast.length} 个节点</button><span class="bridge-empty-last">${escapeHtml(pendingLastNames.slice(0, 6).join("、"))}${pendingLastNames.length > 6 ? ` 等 ${pendingLastNames.length} 个` : ""}</span>` : ""}
       </div>
     `, { keyAttribute: "data-ui-key" });
     if (detail) detail.hidden = true;
@@ -5213,6 +5228,16 @@ async function handleAction(event) {
       const result = await api("/api/bridges/stop", { id: button.dataset.id });
       await loadStatus({ forceFresh: true });
       showToast(result.killed_browsers ? "已停止端口，关联浏览器已关闭" : "已停止端口");
+    } else if (action === "start-last") {
+      const result = await api("/api/bridges/start-last", {});
+      await loadStatus({ forceFresh: true });
+      const started = (result.started || []).length;
+      const failed = result.failed || [];
+      if (failed.length) {
+        showToast(`已开启 ${started} 个节点，${failed.length} 个失败：${failed.map((item) => `${item.node_name || "节点"}（${item.error}）`).join("；")}`, "error");
+      } else {
+        showToast(started ? `已开启上次的 ${started} 个节点` : "上次的节点都已在运行");
+      }
     } else if (action === "stop-all") {
       const runningCount = runningBridges().length;
       if (!await confirmAction(`将停止全部 ${runningCount} 个本地代理${appState.smartGateway?.running ? "并停止智能网关" : ""}。现有连接会中断；关联浏览器将关闭，但其 Profile、Cookie 和登录态会保留。`, { title: "停止所有代理", confirmLabel: "全部停止" })) return;
