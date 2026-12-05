@@ -10926,28 +10926,43 @@ def start_last_session() -> dict[str, Any]:
     started: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
     skipped = missing = 0
+
+    def attempt(item: dict[str, Any], *, keep_port: bool) -> BaseException | None:
+        payload: dict[str, Any] = {"node_id": item["node_id"], "core": item["core"]}
+        if keep_port and item["port"]:
+            payload["port"] = item["port"]
+        try:
+            bridge = start_bridge(payload)
+        except Exception as exc:
+            return exc
+        started.append(bridge)
+        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
+        return None
+
+    def fail(item: dict[str, Any], error: BaseException) -> None:
+        failed.append({"node_id": item["node_id"], "node_name": item["node_name"], "error": str(error)[:300]})
+        log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{error}", level="error", category="代理")
+
+    # 第一轮都沿用上次的端口，方便已按该端口配置的客户端。原端口不可用的节点留到第二轮
+    # 再自动分配端口：此时其余节点已占住各自的原端口，自动分配不会抢到别的节点上次用的端口。
+    retry: list[dict[str, Any]] = []
     for item in pending:
         if not item["exists"]:
             missing += 1
-            continue
-        if item["running"]:
+        elif item["running"]:
             skipped += 1
-            continue
-        payload: dict[str, Any] = {"node_id": item["node_id"], "core": item["core"]}
-        try:
-            try:
-                # 优先沿用上次的端口，方便已按该端口配置的客户端；端口不可用时改为自动分配。
-                bridge = start_bridge({**payload, "port": item["port"]} if item["port"] else payload)
-            except Exception:
-                if not item["port"] or SHUTTING_DOWN.is_set():
-                    raise
-                bridge = start_bridge(payload)
-        except Exception as exc:
-            failed.append({"node_id": item["node_id"], "node_name": item["node_name"], "error": str(exc)[:300]})
-            log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{exc}", level="error", category="代理")
-            continue
-        started.append(bridge)
-        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
+        else:
+            error = attempt(item, keep_port=True)
+            if error is None:
+                continue
+            if item["port"] and not SHUTTING_DOWN.is_set():
+                retry.append(item)
+            else:
+                fail(item, error)
+    for item in retry:
+        error = attempt(item, keep_port=False)
+        if error is not None:
+            fail(item, error)
     return {"ok": not failed, "started": started, "failed": failed, "skipped": skipped, "missing": missing}
 
 
@@ -14320,7 +14335,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 json_response(self, start_last_session())
             elif self.path == "/api/bridges/stop":
                 result = stop_bridge(str(payload.get("id") or ""))
-                forget_last_session_node(str(payload.get("id") or ""))
+                # 批量停止全部代理时前端会带上 keep_last_session，整组记录保持不变。
+                if payload.get("keep_last_session") is not True:
+                    forget_last_session_node(str(payload.get("id") or ""))
                 json_response(self, result)
                 log_event("停止本地代理", category="代理")
             elif self.path == "/api/bridges/stop-all":

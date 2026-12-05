@@ -4578,7 +4578,9 @@ async function batchStopNodes() {
   const bridges = [...appState.selectedNodeIds].map(bridgeForNode).filter(Boolean);
   if (!bridges.length) return showToast("所选节点没有运行中的代理");
   if (!await confirmAction(`将停止 ${bridges.length} 个代理，相关连接会中断，关联浏览器会关闭；浏览器 Profile、Cookie 和登录态会保留。`, { title: "批量停止代理", confirmLabel: "批量停止" })) return;
-  for (const bridge of bridges) await api("/api/bridges/stop", { id: bridge.id });
+  // 一次停掉全部运行中的代理等同于「全部停止」：保留「上次开启的节点」整组记录。
+  const stopsEverything = bridges.length >= runningBridges().length;
+  for (const bridge of bridges) await api("/api/bridges/stop", { id: bridge.id, keep_last_session: stopsEverything });
   await loadStatus({ forceFresh: true });
   clearNodeSelections();
   showToast(`已停止 ${bridges.length} 个代理`);

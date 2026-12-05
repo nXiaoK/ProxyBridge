@@ -109,10 +109,28 @@ class WorkspaceFeatureTests(unittest.TestCase):
         self.assertEqual(calls, [{"node_id": hk, "core": "auto", "port": 21001}, {"node_id": hk, "core": "auto"}])
         self.assertEqual((len(result["started"]), result["skipped"], result["missing"], result["failed"]), (1, 1, 1, []))
 
+        # 原端口被占用的节点排到最后再自动分配，不会抢走后面节点上次用的端口。
+        run(ph, 21003, "stopped")
+        taken: set[int] = set()
+        order: list[tuple[str, int]] = []
+
+        def allocating_start(request: dict) -> dict:
+            port = request.get("port")
+            if port == 21003:
+                raise RuntimeError("端口已被占用")
+            port = port or next(candidate for candidate in range(21001, 21010) if candidate not in taken | {21003})
+            taken.add(port)
+            order.append((request["node_id"], port))
+            return {"id": f"b-{port}", "node_id": request["node_id"], "node_name": "", "port": port}
+
+        with mock.patch.object(app, "start_bridge", side_effect=allocating_start):
+            app.start_last_session()
+        self.assertEqual(order, [(hk, 21001), (ph, 21002)])
+
         with mock.patch.object(app, "start_bridge", side_effect=RuntimeError("核心启动失败")):
             failed = app.start_last_session()
         self.assertFalse(failed["ok"])
-        self.assertEqual([item["node_id"] for item in failed["failed"]], [hk])
+        self.assertEqual([item["node_id"] for item in failed["failed"]], [ph, hk])
 
     def test_regions_include_flags_chinese_contiguous_and_no_substring_code(self) -> None:
         for name, expected in [("PH-01", "菲律宾"), ("🇮🇩01", "印度尼西亚"), ("香港01", "香港"),
