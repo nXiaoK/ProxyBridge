@@ -5988,6 +5988,16 @@ function bindEvents() {
     if (event.target === event.currentTarget) closeKernelReleases();
   });
   $("#browserConfigForm").addEventListener("submit", submitBrowserConfig);
+  $("#browserConfigForm").addEventListener("change", (event) => {
+    // 新建时预选的本机核心数只适用于伪装成本机系统；改成其他系统后恢复「随种子」。
+    if (browserConfigState?.mode !== "create" || event.target.name !== "platform") return;
+    const cores = event.currentTarget.elements.hardware_concurrency;
+    const hostCores = String(appState.platform?.browser_default_hardware_concurrency || 0);
+    if (!cores || hostCores === "0") return;
+    const hostPlatform = ["auto", "macos"].includes(event.target.value);
+    if (!hostPlatform && cores.value === hostCores) cores.value = "0";
+    else if (hostPlatform && cores.value === "0") cores.value = hostCores;
+  });
   $("#browserConfigTabs").addEventListener("click", (event) => {
     const tab = event.target.closest("[data-config-tab]");
     if (tab) setBrowserConfigTab(tab.dataset.configTab);
