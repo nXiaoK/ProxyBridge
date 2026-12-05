@@ -40,6 +40,12 @@
       const favorite = Boolean(node.favorite);
       const subtitle = bridge ? `:${bridge.port} · ${healthError ? "探测异常" : "运行中"}` : healthError ? `上次退出异常 · ${previousBridge.health.error || "查看系统日志"}` : node.browser_preserved ? "已从订阅移除 · 仅为浏览器记录保留" : (node.remark || server);
       const protocolLabel = [node.protocol, node.transport, node.security].filter(Boolean).join(" · ");
+      // 窄列表里只放识别节点所需的信息：地区、协议、出口 IP，以及运行/异常/备注；
+      // 核心和入口地址在右侧详情栏里看，没有出口记录时才在这里显示入口地址。
+      const hasExit = Boolean(appState.tests?.[node.id]?.exit?.ip);
+      // 运行端口和异常状态排在出口 IP 之前并完整显示；备注或入口地址排在最后，放不下时省略。
+      const statusLabel = bridge ? `:${bridge.port}${healthError ? " 探测异常" : ""}` : healthError ? "上次退出异常" : "";
+      const showSubtitle = !statusLabel && Boolean(node.browser_preserved || node.remark || !hasExit);
       const isActive = activeNodeId() === node.id;
       // 三栏布局：列表行只保留识别节点所需的信息，启动、复制等操作统一放在右侧详情栏。
       return `
@@ -58,10 +64,10 @@
             </div>
             <div class="node-meta-line">
               <span class="region-cell" title="${escapeHtml(node.region || "未分类")}">${escapeHtml(regionCode)}</span>
-              <span class="protocol-tag" title="${escapeHtml(protocolLabel)}">${escapeHtml(node.protocol || "—")}</span>
-              <span class="core-tag" title="${node.fallback_enabled ? "启动失败时会尝试备用核心" : "首选代理核心"}">${escapeHtml(coreLabel)}${node.fallback_enabled ? " ↗" : ""}</span>
+              <span class="protocol-tag" title="${escapeHtml(`${protocolLabel} · 核心 ${coreLabel}${node.fallback_enabled ? "（失败时尝试备用核心）" : ""}`)}">${escapeHtml(node.protocol || "—")}</span>
+              ${statusLabel ? `<span class="node-status ${healthError ? "text-error" : ""}" title="${escapeHtml(subtitle)}">${escapeHtml(statusLabel)}</span>` : ""}
               ${renderExitCell(node)}
-              <span class="node-source ${healthError ? "text-error" : ""}" title="${escapeHtml(subtitle)}">${escapeHtml(subtitle)}</span>
+              ${showSubtitle ? `<span class="node-source" title="${escapeHtml(subtitle)}">${escapeHtml(subtitle)}</span>` : ""}
             </div>
           </td>
           <td class="node-latency-col">${latencyCell(node.id)}${runningBrowserCount ? `<span class="button-count" title="运行中的浏览器">${runningBrowserCount}</span>` : ""}</td>
@@ -98,7 +104,7 @@
                 <span class="node-group-meta">${group.nodes.length} 节点 · ${runningCount} 运行 · 平均 ${escapeHtml(groupAverageLatency(group.nodes))}${meta ? ` · ${escapeHtml(meta)}` : ""}</span>
               </span>
             </button>
-            <span class="node-group-actions"><button type="button" class="row-button" data-action="test-node-group" data-group="${escapeHtml(group.id)}">测速本组</button><button type="button" class="row-button" data-action="start-fastest-group" data-group="${escapeHtml(group.id)}">启动最快</button></span>
+            <span class="node-group-actions"><button type="button" class="row-button" data-action="test-node-group" data-group="${escapeHtml(group.id)}" title="测速本组全部节点">测速</button><button type="button" class="row-button" data-action="start-fastest-group" data-group="${escapeHtml(group.id)}" title="启动本组延迟最低的节点">启动最快</button></span>
           </td>
         </tr>
       `;

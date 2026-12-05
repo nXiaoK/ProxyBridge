@@ -1001,7 +1001,8 @@ tbody tr.node-group-header td {
 .latency-badge.is-slow,
 .latency-badge.is-error { background: color-mix(in oklab, var(--danger) 12%, var(--color-transparent)); color: var(--danger); }
 .latency-badge.is-idle { color: var(--text-tertiary); }
-.latency-badge.is-stale { border-color: color-mix(in oklab, var(--warning) 45%, var(--color-transparent)); }
+/* 过期结果只用虚线边框和变淡表示，不再追加文字，避免在窄列表里被截断。 */
+.latency-badge.is-stale { border-style: dashed; border-color: color-mix(in oklab, currentColor 55%, var(--color-transparent)); opacity: 0.75; }
 .virtual-spacer,
 .virtual-spacer:hover { pointer-events: none; }
 .virtual-spacer td,
@@ -1109,13 +1110,20 @@ tbody tr.node-group-header td {
 }
 .node-meta-line > * { flex: 0 0 auto; }
 .node-meta-line :is(.protocol-tag, .core-tag, .region-cell) { padding: 0; border: 0; background: var(--color-transparent); color: inherit; font-size: inherit; font-weight: 400; }
-.node-meta-line > .node-source { flex: 1 1 0; min-width: 0; max-width: none; overflow: hidden; text-overflow: ellipsis; }
-.node-meta-line .exit-cell { flex: 0 1 auto; }
+/* 放不下时先压缩末尾的备注/入口地址，再压缩出口 IP（都以省略号结尾）。 */
+.node-meta-line > .node-source { flex: 0 1000 auto; min-width: 0; max-width: none; overflow: hidden; text-overflow: ellipsis; }
+.node-meta-line .exit-cell { flex: 0 1 auto; min-width: 0; max-width: none; }
+/* 出口地区与节点地区一致时不重复显示（悬停提示里仍有），只在不一致时用警告色标出。 */
+.node-meta-line .exit-cell:not(.is-mismatch) .exit-region { display: none; }
+.node-meta-line > .node-status { color: var(--success); font-variant-numeric: tabular-nums; }
+.node-meta-line > .node-status.text-error { color: var(--danger); }
+/* 三栏布局里分组行的按钮更短，把宽度让给「节点数 · 运行数 · 平均延迟」。 */
+#nodeViewport .node-group-toggle { right: 132px; }
 .node-meta-line > * + *::before { content: "·"; margin-right: 6px; color: var(--text-tertiary); }
 /* 当前在详情栏打开的节点：系统列表式的实色高亮。 */
 #nodeViewport > table > tbody > tr.node-row.is-active > td,
 #nodeViewport > table > tbody > tr.node-row.is-active:hover > td { background: var(--accent); color: #ffffff; }
-#nodeViewport tr.node-row.is-active :is(.node-name, .node-source, .node-meta-line, .node-meta-line *, .exit-cell, .favorite-toggle, .latency-badge) { color: #ffffff; }
+#nodeViewport tr.node-row.is-active :is(.node-name, .node-source, .node-status, .node-meta-line, .node-meta-line *, .exit-cell, .favorite-toggle, .latency-badge) { color: #ffffff; }
 #nodeViewport tr.node-row.is-active .latency-badge { background: rgba(255, 255, 255, 0.2); border-color: rgba(255, 255, 255, 0.3); }
 #nodeViewport tr.node-row.is-active .node-meta-line > * + *::before { color: rgba(255, 255, 255, 0.7); }
 
@@ -1506,3 +1514,34 @@ tbody tr.node-group-header td {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
 }
+
+/* 「上次开启的节点」：工具栏下拉面板与运行中代理页空状态共用同一份列表。 */
+.last-session-menu { position: relative; }
+.last-session-menu > summary { list-style: none; cursor: pointer; }
+.last-session-menu > summary::-webkit-details-marker { display: none; }
+.last-session-panel { display: flex; flex-direction: column; gap: 8px; text-align: left; }
+.last-session-menu[open] > .last-session-panel {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 8;
+  width: 420px;
+  max-width: calc(100vw - 32px);
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-modal);
+}
+.last-session-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: var(--text-primary); font-size: var(--font-size-sm); }
+.last-session-head span { color: var(--text-tertiary); font-size: var(--font-size-xs); }
+.last-session-list { display: flex; max-height: 320px; flex-direction: column; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.last-session-item { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 8px 0; border-top: 0.5px solid var(--separator); }
+.last-session-item.is-missing { opacity: 0.55; }
+.last-session-region { display: inline-flex; flex: 0 0 34px; height: 24px; align-items: center; justify-content: center; border-radius: var(--radius-sm); background: var(--bg-hover); color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: 600; }
+.last-session-text { display: flex; flex: 1 1 0; min-width: 0; flex-direction: column; gap: 2px; }
+.last-session-text strong { overflow: hidden; color: var(--text-primary); font-size: var(--font-size-sm); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.last-session-text span { overflow: hidden; color: var(--text-tertiary); font-size: var(--font-size-xs); text-overflow: ellipsis; white-space: nowrap; }
+.last-session-item .row-button, .last-session-item .status-pill { flex: 0 0 auto; }
+.last-session-all { align-self: stretch; }
+.last-session-inline { width: min(460px, 100%); margin-top: 6px; padding: 12px; border: 0.5px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-panel); }

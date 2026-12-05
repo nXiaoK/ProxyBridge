@@ -126,6 +126,12 @@ class WorkspaceFeatureTests(unittest.TestCase):
         with mock.patch.object(app, "start_bridge", side_effect=allocating_start):
             app.start_last_session()
         self.assertEqual(order, [(hk, 21001), (ph, 21002)])
+        # 状态接口带上识别节点所需的信息，并保留记住的原端口。
+        shown = {item["node_id"]: item for item in app.last_session_payload(app.load_state())["items"]}
+        self.assertEqual((shown[ph]["node_name"], shown[ph]["region"], shown[ph]["region_code"], shown[ph]["port"]),
+                         ("PH-fast", "菲律宾", "PH", 21003))
+        self.assertEqual(shown[hk]["protocol"], "vless")
+        self.assertGreater(shown[hk]["started_at"], 0)
 
         with mock.patch.object(app, "start_bridge", side_effect=RuntimeError("核心启动失败")):
             failed = app.start_last_session()
