@@ -32,8 +32,8 @@
 
   /* 桌面侧栏和工具栏尺寸，窄屏由页面层覆盖。 */
   --sidebar-width: 212px;
-  /* 三栏布局中栏（节点 / 代理列表）的宽度：随窗口伸缩，限制在 320–440px 之间。 */
-  --list-pane-width: clamp(320px, 34vw, 440px);
+  /* 三栏布局中栏（节点 / 代理列表）的宽度：随窗口伸缩，限制在 340–460px 之间。 */
+  --list-pane-width: clamp(340px, 36vw, 460px);
   /* 详情栏与概览页的分组底色：比内容区略深，用来衬托白色分组卡片，明暗主题自动跟随。 */
   --bg-grouped: color-mix(in oklab, var(--text-primary) 4%, var(--bg-content));
   --toolbar-height: 56px;

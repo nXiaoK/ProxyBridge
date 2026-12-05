@@ -1685,6 +1685,56 @@ function runningBridges() {
   return appState.bridges.filter((bridge) => ["running", "starting"].includes(bridge.status));
 }
 
+// 上次开启的节点中，节点仍存在且当前没有在运行的那些（「开启上次的节点」实际会启动的）。
+function pendingLastSessionItems() {
+  return (appState.lastSession?.items || []).filter((item) => item.exists && !item.running);
+}
+
+// 「上次开启的节点」列表：每行显示名称、地区、协议、端口和上次运行时间，可单独开启或整组开启。
+function lastSessionListHtml() {
+  const items = appState.lastSession?.items || [];
+  const pending = pendingLastSessionItems();
+  const rows = items.map((item) => {
+    const code = String(item.region_code || "").toUpperCase();
+    const meta = [
+      item.region || "",
+      item.protocol || "",
+      item.port ? `端口 ${item.port}` : "",
+      item.started_at ? `${formatRelativeTime(item.started_at)}运行` : "",
+    ].filter(Boolean);
+    const state = !item.exists
+      ? `<span class="status-pill is-idle">节点已删除</span>`
+      : item.running
+        ? `<span class="status-pill is-ok">运行中</span>`
+        : `<button type="button" class="row-button" data-action="start-last" data-node="${escapeHtml(item.node_id)}">开启</button>`;
+    return `<li class="last-session-item ${item.exists ? "" : "is-missing"}">
+      <span class="last-session-region" title="${escapeHtml(item.region || "未分类")}">${escapeHtml(code && code !== "ZZ" ? code : "—")}</span>
+      <span class="last-session-text"><strong title="${escapeHtml(item.node_name || "")}">${escapeHtml(item.node_name || "未命名节点")}</strong><span title="${item.started_at ? escapeHtml(formatTime(item.started_at)) : ""}">${escapeHtml(meta.join(" · "))}</span></span>
+      ${state}
+    </li>`;
+  }).join("");
+  return `<div class="last-session-head"><strong>上次开启的节点</strong><span>${items.length} 个节点</span></div>
+    <ul class="last-session-list">${rows}</ul>
+    <button type="button" class="primary-button last-session-all" data-action="start-last" ${pending.length ? "" : "disabled"}>${pending.length ? `全部开启（${pending.length}）` : "已全部在运行"}</button>`;
+}
+
+// 节点页与运行中代理页工具栏里的「上次开启」菜单；没有记录时隐藏。
+function renderLastSessionMenus() {
+  const items = appState.lastSession?.items || [];
+  const pending = pendingLastSessionItems();
+  const html = items.length ? lastSessionListHtml() : "";
+  document.querySelectorAll(".last-session-menu").forEach((menu) => {
+    menu.hidden = !items.length;
+    if (!items.length) menu.removeAttribute("open");
+    menu.querySelector("summary").textContent = pending.length ? `上次开启（${pending.length}）` : "上次开启";
+    const panel = menu.querySelector(".last-session-panel");
+    if (panel.dataset.html !== html) {
+      panel.dataset.html = html;
+      panel.innerHTML = html;
+    }
+  });
+}
+
 function nodeById(nodeId) {
   return appState.nodes.find((node) => node.id === nodeId);
 }
@@ -1803,6 +1853,7 @@ function renderActiveView({ force = false } = {}) {
         "bridges",
         {
           bridges: appState.bridges,
+          lastSession: appState.lastSession,
           pool: appState.pool,
           smartGateway: appState.smartGateway,
           docker: dockerRuntime(),
@@ -1905,6 +1956,7 @@ function applyStatusSnapshot(status) {
   appState.nodes = status.nodes || [];
   appState.regions = Array.isArray(status.regions) ? status.regions : appState.regions;
   appState.bridges = status.bridges || [];
+  appState.lastSession = status.last_session || { updated_at: 0, items: [] };
   appState.tests = status.tests || {};
   appState.speedTest = status.speed_test || { settings: null, tasks: [] };
   appState.subscriptionSettings = status.subscription_settings || { allow_non_public_urls: false };
@@ -1927,6 +1979,7 @@ function applyStatusSnapshot(status) {
   appState.update = status.update || null;
   noteUpdateStatus(previousUpdate, appState.update);
   if ("sync_openssl" in status) appState.syncOpenssl = Boolean(status.sync_openssl);
+  renderLastSessionMenus();
   render();
 }
 
@@ -2356,13 +2409,13 @@ function filteredRequestLogs() {
 function latencyCell(nodeId) {
   const result = appState.tests[nodeId];
   if (!result) return `<button class="latency-badge is-idle" data-action="test" data-node="${escapeHtml(nodeId)}" title="点击测速">未测试</button>`;
-  if (!result.ok) return `<button class="latency-badge is-error" data-action="test" data-node="${escapeHtml(nodeId)}" title="${escapeHtml(result.message || "测速失败")}">失败 · 重测</button>`;
+  if (!result.ok) return `<button class="latency-badge is-error" data-action="test" data-node="${escapeHtml(nodeId)}" title="${escapeHtml(`${result.message || "测速失败"} · 点击重测`)}">失败</button>`;
   if (!Number.isFinite(result.latency_ms) || result.latency_ms < 0) return `<button class="latency-badge is-idle" data-action="test" data-node="${escapeHtml(nodeId)}" title="点击重测" data-i18n>无延迟数据</button>`;
   const ms = Number(result.latency_ms);
   const speed = ms < LATENCY_WARNING_MS ? "is-ok" : ms < LATENCY_SLOW_MS ? "is-warn" : "is-slow";
   const rate = Math.round(Number(result.success_rate || 0) * 100);
   const age = result.age_seconds == null ? "未知" : `${formatDuration(result.age_seconds)}前`;
-  return `<button class="latency-badge ${speed} ${result.stale ? "is-stale" : ""}" data-action="test" data-node="${escapeHtml(nodeId)}" title="成功率 ${rate}% · ${escapeHtml(age)}${result.message ? ` · ${escapeHtml(result.message)}` : ""}">${ms} ms${result.stale ? " · 过期" : ""}</button>`;
+  return `<button class="latency-badge ${speed} ${result.stale ? "is-stale" : ""}" data-action="test" data-node="${escapeHtml(nodeId)}" title="${result.stale ? "结果已过期，点击重测 · " : ""}成功率 ${rate}% · ${escapeHtml(age)}${result.message ? ` · ${escapeHtml(result.message)}` : ""}">${ms} ms</button>`;
 }
 
 function filteredNodes() {
@@ -2781,6 +2834,7 @@ function renderBridges() {
   const count = $("#bridgesCount");
   if (count) count.textContent = `${bridges.length} 个运行中`;
   $("#stopAll").disabled = bridges.length === 0 && !appState.smartGateway?.running;
+  const hasLastSession = Boolean(appState.lastSession?.items?.length);
 
   if (!bridges.length) {
     uiCore.patchKeyedHtml(list, `
@@ -2788,6 +2842,7 @@ function renderBridges() {
         <div class="status-orb idle">${icon("minus")}</div>
         <strong>暂无运行中的本地代理</strong>
         <span>在「节点」里启动一个节点后，它会在这里显示为一张独立的端口卡片。同一端口同时支持 SOCKS5、HTTP 代理和 HTTPS CONNECT。</span>
+        ${hasLastSession ? `<div class="last-session-panel last-session-inline">${lastSessionListHtml()}</div>` : ""}
       </div>
     `, { keyAttribute: "data-ui-key" });
     if (detail) detail.hidden = true;
@@ -4563,7 +4618,9 @@ async function batchStopNodes() {
   const bridges = [...appState.selectedNodeIds].map(bridgeForNode).filter(Boolean);
   if (!bridges.length) return showToast("所选节点没有运行中的代理");
   if (!await confirmAction(`将停止 ${bridges.length} 个代理，相关连接会中断，关联浏览器会关闭；浏览器 Profile、Cookie 和登录态会保留。`, { title: "批量停止代理", confirmLabel: "批量停止" })) return;
-  for (const bridge of bridges) await api("/api/bridges/stop", { id: bridge.id });
+  // 一次停掉全部运行中的代理等同于「全部停止」：保留「上次开启的节点」整组记录。
+  const stopsEverything = bridges.length >= runningBridges().length;
+  for (const bridge of bridges) await api("/api/bridges/stop", { id: bridge.id, keep_last_session: stopsEverything });
   await loadStatus({ forceFresh: true });
   clearNodeSelections();
   showToast(`已停止 ${bridges.length} 个代理`);
@@ -5213,6 +5270,17 @@ async function handleAction(event) {
       const result = await api("/api/bridges/stop", { id: button.dataset.id });
       await loadStatus({ forceFresh: true });
       showToast(result.killed_browsers ? "已停止端口，关联浏览器已关闭" : "已停止端口");
+    } else if (action === "start-last") {
+      // 带 data-node 时只开启列表里的这一个节点，否则开启整组。
+      const result = await api("/api/bridges/start-last", button.dataset.node ? { node_ids: [button.dataset.node] } : {});
+      await loadStatus({ forceFresh: true });
+      const started = (result.started || []).length;
+      const failed = result.failed || [];
+      if (failed.length) {
+        showToast(`已开启 ${started} 个节点，${failed.length} 个失败：${failed.map((item) => `${item.node_name || "节点"}（${item.error}）`).join("；")}`, "error");
+      } else {
+        showToast(started ? `已开启 ${started} 个节点` : "上次的节点都已在运行");
+      }
     } else if (action === "stop-all") {
       const runningCount = runningBridges().length;
       if (!await confirmAction(`将停止全部 ${runningCount} 个本地代理${appState.smartGateway?.running ? "并停止智能网关" : ""}。现有连接会中断；关联浏览器将关闭，但其 Profile、Cookie 和登录态会保留。`, { title: "停止所有代理", confirmLabel: "全部停止" })) return;
@@ -5988,7 +6056,13 @@ function bindEvents() {
     if (event.target === event.currentTarget) closeKernelReleases();
   });
   $("#browserConfigForm").addEventListener("submit", submitBrowserConfig);
-  $("#browserConfigForm").addEventListener("change", (event) => {
+  // 点击「上次开启」面板以外的位置时收起面板。
+document.addEventListener("click", (event) => {
+  document.querySelectorAll(".last-session-menu[open]").forEach((menu) => {
+    if (!menu.contains(event.target)) menu.removeAttribute("open");
+  });
+});
+$("#browserConfigForm").addEventListener("change", (event) => {
     // 新建时预选的本机核心数只适用于伪装成本机系统；改成其他系统后恢复「随种子」。
     if (browserConfigState?.mode !== "create" || event.target.name !== "platform") return;
     const cores = event.currentTarget.elements.hardware_concurrency;
