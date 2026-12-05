@@ -1314,6 +1314,10 @@ class AppRemoteBrowserTests(unittest.TestCase):
         lookup_patch = mock.patch.object(app, "lookup_browser_exit", side_effect=OSError("offline"))
         lookup_patch.start()
         self.addCleanup(lookup_patch.stop)
+        # 主查询失败后的备用查询同样会连接该端口，一并模拟为无结果。
+        fallback_patch = mock.patch.object(app, "fallback_browser_exit_lookup", return_value=None)
+        fallback_patch.start()
+        self.addCleanup(fallback_patch.stop)
         with app.EXIT_LOCALE_CACHE_LOCK:
             app.EXIT_LOCALE_CACHE.clear()
 
