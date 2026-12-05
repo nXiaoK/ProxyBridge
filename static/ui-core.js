@@ -157,7 +157,36 @@
     }
   }
 
-  const api = { planKeyedDiff, patchKeyedHtml, protectedRowKeys, maskSensitiveUrl };
+  async function saveExport(blob, filename, windowObject = root) {
+    const native = windowObject.webkit?.messageHandlers?.proxyBridgeSaveFile;
+    if (native) {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new windowObject.FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      const saved = await native.postMessage({ filename, base64: dataUrl.slice(dataUrl.indexOf(",") + 1) });
+      return saved === true ? "saved" : "cancelled";
+    }
+    if (/ProxyBridgeShell/.test(windowObject.navigator.userAgent)) {
+      throw new Error("当前 macOS App 不支持保存导出文件，请更新 App");
+    }
+    const url = windowObject.URL.createObjectURL(blob);
+    const link = windowObject.document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    windowObject.document.body.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      windowObject.setTimeout(() => windowObject.URL.revokeObjectURL(url), 1000);
+    }
+    return "started";
+  }
+
+  const api = { planKeyedDiff, patchKeyedHtml, protectedRowKeys, maskSensitiveUrl, saveExport };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root) root.ProxyBridgeUiCore = api;
 })(typeof window !== "undefined" ? window : globalThis);

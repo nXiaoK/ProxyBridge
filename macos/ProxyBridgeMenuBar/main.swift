@@ -486,6 +486,58 @@ struct GenericOK: Decodable {
     let ok: Bool?
 }
 
+final class ConsoleDownloadHandler: NSObject, WKScriptMessageHandlerWithReply {
+    private let backendURL: URL
+    weak var window: NSWindow?
+    private var saveInProgress = false
+
+    init(backendURL: URL) {
+        self.backendURL = backendURL
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame,
+              origin.`protocol` == backendURL.scheme,
+              origin.host == backendURL.host,
+              origin.port == backendURL.port else {
+            replyHandler(nil, "仅控制台可保存导出文件")
+            return
+        }
+        guard let payload = message.body as? [String: String],
+              let filename = payload["filename"], !filename.isEmpty,
+              filename != ".", filename != "..", !filename.contains("/"),
+              let encoded = payload["base64"], let data = Data(base64Encoded: encoded) else {
+            replyHandler(nil, "导出文件格式无效")
+            return
+        }
+        guard let window, window.isVisible, !saveInProgress else {
+            replyHandler(nil, "当前无法打开保存窗口，请关闭其他保存对话框后重试")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = filename
+        saveInProgress = true
+        panel.beginSheetModal(for: window) { response in
+            defer { self.saveInProgress = false }
+            guard response == .OK, let destination = panel.url else {
+                replyHandler(false, nil)
+                return
+            }
+            do {
+                try data.write(to: destination, options: .atomic)
+                replyHandler(true, nil)
+            } catch {
+                replyHandler(nil, "保存文件失败：\(error.localizedDescription)")
+            }
+        }
+    }
+}
+
 final class ConsoleWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     private let webView: WKWebView
     private let backendURL: URL
@@ -500,6 +552,8 @@ final class ConsoleWindowController: NSWindowController, NSWindowDelegate, WKNav
         // Tag the WebView so the web UI can detect the native shell and hide
         // the browser-only chrome (fake traffic lights, outer window padding).
         configuration.applicationNameForUserAgent = "ProxyBridgeShell/1.0"
+        let downloadHandler = ConsoleDownloadHandler(backendURL: backendURL)
+        configuration.userContentController.addScriptMessageHandler(downloadHandler, contentWorld: .page, name: "proxyBridgeSaveFile")
         self.webView = WKWebView(frame: .zero, configuration: configuration)
 
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1360, height: 800)
@@ -516,6 +570,7 @@ final class ConsoleWindowController: NSWindowController, NSWindowDelegate, WKNav
         window.minSize = NSSize(width: 960, height: 600)
         window.center()
         super.init(window: window)
+        downloadHandler.window = window
         window.delegate = self
         window.isReleasedWhenClosed = false
         webView.navigationDelegate = self
@@ -857,6 +912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func bootstrapBackend() {
         guard !terminationRequested(), !isBootstrappingBackend else { return }
+        if reportBackendPortConflict() { return }
         isBootstrappingBackend = true
         bootstrapGeneration &+= 1
         let generation = bootstrapGeneration
@@ -883,6 +939,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    @discardableResult
+    private func reportBackendPortConflict() -> Bool {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return false }
+        let bindError = withUnsafeTemporaryAllocation(of: sockaddr_in.self, capacity: 1) { buffer -> Int32 in
+            var reuse: Int32 = 1
+            _ = setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            buffer[0] = sockaddr_in(
+                sin_len: UInt8(MemoryLayout<sockaddr_in>.size),
+                sin_family: sa_family_t(AF_INET),
+                sin_port: UInt16(backendPort).bigEndian,
+                sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")),
+                sin_zero: (0, 0, 0, 0, 0, 0, 0, 0)
+            )
+            return buffer.baseAddress!.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 ? 0 : errno
+            }
+        }
+        close(descriptor)
+        guard bindError == EADDRINUSE else { return false }
+        let message = "管理端口 \(backendPort) 已被占用"
+        isBootstrappingBackend = false
+        startupStatus = nil
+        lastError = message
+        rebuildMenu()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.terminationRequested(), self.lastError == message else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = message
+            alert.informativeText = "请关闭占用该端口的程序，然后从 Proxy Bridge 菜单选择「重启后端」。"
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+        return true
     }
 
     private func terminationRequested() -> Bool {
@@ -1413,6 +1506,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             env["PATH"] = "\(pythonExecutable.deletingLastPathComponent().path):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env.removeValue(forKey: "PYTHONHOME")
             env.removeValue(forKey: "PYTHONPATH")
+            // 禁止 Python 生成字节码缓存，避免首次运行修改已签名的 App 资源（载荷回退也继承此设置）。
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PROXY_BRIDGE_PORT"] = "\(backendPort)"
             env["PROXY_BRIDGE_WORKDIR"] = appSupportURL.path
             env["PROXY_BRIDGE_PARENT_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
@@ -1599,6 +1694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             if exitedBeforeReadiness {
+                if self.reportBackendPortConflict() { return }
                 self.lastError = "后端进程在就绪前退出（状态码 \(process.terminationStatus)）"
             } else {
                 self.lastError = "后端进程意外退出（状态码 \(process.terminationStatus)）"
@@ -1659,6 +1755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             isBootstrappingBackend = false
             _ = clearBackendState(for: process, matching: backendLogSession)
+            if !terminationRequested(), reportBackendPortConflict() { return }
             rebuildMenu()
         }
     }
