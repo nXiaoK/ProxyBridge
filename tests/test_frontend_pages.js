@@ -80,7 +80,35 @@ test("node page module renders stable keys and escapes node names", (t) => {
   assert.match(rows.innerHTML, /&lt;img onerror=bad>/);
   assert.doesNotMatch(rows.innerHTML, /<img onerror/);
   assert.match(rows.innerHTML, /class="exit-cell is-empty" title="测速成功后显示节点真实出口 IP">—/);
-  assert.match(rows.innerHTML, /<td colspan="8">/);
+  assert.match(rows.innerHTML, /<td colspan="3">/);
+  // 三栏布局：行内不再放启动 / 停止按钮，未选中时不带高亮。
+  assert.doesNotMatch(rows.innerHTML, /data-action="start"/);
+  assert.doesNotMatch(rows.innerHTML, /is-active/);
+});
+
+test("node page highlights the node opened in the detail pane", (t) => {
+  const previousDocument = global.document;
+  const previousComputedStyle = global.getComputedStyle;
+  global.document = { documentElement: { dataset: { nodeDensity: "compact" } } };
+  global.getComputedStyle = () => ({ getPropertyValue: () => "44px" });
+  t.after(() => { global.document = previousDocument; global.getComputedStyle = previousComputedStyle; });
+  const rows = element();
+  const nodes = [{ id: "a", name: "A", protocol: "vless" }, { id: "b", name: "B", protocol: "vless" }];
+  const render = createNodeRenderer({
+    $: (selector) => selector === "#nodeRows" ? rows : element(),
+    appState: { nodes, selectedNodeIds: new Set(), filters: { search: "" } },
+    activeNodeId: () => "b",
+    bridgeForNode: () => null, mostRecentBridgeForNode: () => null, browserEnabled: () => false,
+    browserInstancesForNode: () => [], runningBrowserInstancesForNode: () => [], escapeHtml,
+    icon: () => "", latencyCell: () => "未测试", isNodeGroupCollapsed: () => false,
+    groupAverageLatency: () => "—", initials: () => "G", filteredNodes: () => nodes,
+    groupNodesBySubscription: () => [{ id: "group", name: "Group", kind: "source", nodes }],
+    renderSpeedTestTaskControls() {}, updateBatchActionsBar() {}, bindNodeCheckboxes() {}, formatDuration: () => "1 分钟",
+    uiCore: { patchKeyedHtml: (target, html) => { target.innerHTML = html; } },
+  });
+  render();
+  assert.match(rows.innerHTML, /<tr class="node-row[^"]*is-active[^"]*" data-ui-key="node:b"/);
+  assert.doesNotMatch(rows.innerHTML, /<tr class="node-row[^"]*is-active[^"]*" data-ui-key="node:a"/);
 });
 
 test("node page shows the tested exit IP separately from the entry server", (t) => {

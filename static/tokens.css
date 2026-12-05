@@ -31,7 +31,11 @@
   --radius-xl: var(--radius-lg);
 
   /* 桌面侧栏和工具栏尺寸，窄屏由页面层覆盖。 */
-  --sidebar-width: 232px;
+  --sidebar-width: 212px;
+  /* 三栏布局中栏（节点 / 代理列表）的宽度：随窗口伸缩，限制在 320–440px 之间。 */
+  --list-pane-width: clamp(320px, 34vw, 440px);
+  /* 详情栏与概览页的分组底色：比内容区略深，用来衬托白色分组卡片，明暗主题自动跟随。 */
+  --bg-grouped: color-mix(in oklab, var(--text-primary) 4%, var(--bg-content));
   --toolbar-height: 56px;
   /* 控件高度和表格行高供布局与虚拟列表共同读取。 */
   --control-height: 32px;
@@ -76,8 +80,8 @@
   --bg-scrim: rgba(17, 24, 39, 0.42);
   --bg-modal-scrim: rgba(0, 0, 0, 0.34);
 
-  --nav-selected: rgba(10, 132, 255, 0.14);
-  --nav-selected-text: var(--accent);
+  --nav-selected: var(--accent);
+  --nav-selected-text: #ffffff;
 
   --text-primary: #1d1d1f;
   --text-secondary: rgba(60, 60, 67, 0.72);
@@ -116,8 +120,8 @@
   --bg-scrim: rgba(0, 0, 0, 0.58);
   --bg-modal-scrim: rgba(0, 0, 0, 0.58);
 
-  --nav-selected: rgba(10, 132, 255, 0.26);
-  --nav-selected-text: #6cb6ff;
+  --nav-selected: var(--accent);
+  --nav-selected-text: #ffffff;
 
   --text-primary: #f5f5f7;
   --text-secondary: rgba(235, 235, 245, 0.68);
@@ -156,8 +160,8 @@
     --bg-scrim: rgba(0, 0, 0, 0.58);
     --bg-modal-scrim: rgba(0, 0, 0, 0.58);
 
-    --nav-selected: rgba(10, 132, 255, 0.26);
-    --nav-selected-text: #6cb6ff;
+    --nav-selected: var(--accent);
+    --nav-selected-text: #ffffff;
 
     --text-primary: #f5f5f7;
     --text-secondary: rgba(235, 235, 245, 0.68);
