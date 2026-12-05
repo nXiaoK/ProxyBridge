@@ -3,6 +3,55 @@ const test = require("node:test");
 
 const ui = require("../static/ui-core.js");
 
+test("native exports wait for the save result and preserve the exact file bytes", async () => {
+  let finish;
+  let message;
+  const windowObject = {
+    FileReader: class {
+      readAsDataURL(blob) {
+        assert.equal(blob, "test blob");
+        this.result = "data:text/plain;base64,5pel5b+X";
+        this.onload();
+      }
+    },
+    webkit: { messageHandlers: { proxyBridgeSaveFile: {
+      postMessage: (payload) => new Promise((resolve) => { message = payload; finish = resolve; }),
+    } } },
+  };
+  let result;
+  const pending = ui.saveExport("test blob", "日志.csv", windowObject).then((outcome) => { result = outcome; });
+  await Promise.resolve();
+  assert.deepEqual(message, { filename: "日志.csv", base64: "5pel5b+X" });
+  assert.equal(result, undefined);
+  finish(true);
+  await pending;
+  assert.equal(result, "saved");
+
+  const handler = windowObject.webkit.messageHandlers.proxyBridgeSaveFile;
+  handler.postMessage = async () => false;
+  assert.equal(await ui.saveExport("test blob", "日志.csv", windowObject), "cancelled");
+  handler.postMessage = async () => { throw new Error("保存文件失败"); };
+  await assert.rejects(ui.saveExport("test blob", "日志.csv", windowObject), /保存文件失败/);
+});
+
+test("browser exports still click a download link; old Mac shells report missing support", async () => {
+  const steps = [];
+  const link = { click: () => steps.push("click"), remove: () => steps.push("remove") };
+  const windowObject = {
+    navigator: { userAgent: "Chrome" },
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL: (url) => steps.push(url) },
+    document: { createElement: () => link, body: { appendChild: () => steps.push("append") } },
+    setTimeout: (callback) => callback(),
+  };
+  assert.equal(await ui.saveExport({}, "cookies.json", windowObject), "started");
+  assert.equal(link.download, "cookies.json");
+  assert.equal(link.href, "blob:test");
+  assert.deepEqual(steps, ["append", "click", "remove", "blob:test"]);
+
+  windowObject.navigator.userAgent = "ProxyBridgeShell/1.0";
+  await assert.rejects(ui.saveExport({}, "cookies.json", windowObject), /请更新 App/);
+});
+
 test("keyed diff only replaces changed rows and preserves an active row", () => {
   const operations = ui.planKeyedDiff(
     [{ key: "node:a", html: "same" }, { key: "node:b", html: "old" }, { key: "node:c", html: "gone" }],

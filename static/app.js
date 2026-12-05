@@ -115,6 +115,7 @@ const renderSignatures = new Map();
 let confirmResolver = null;
 let currentNodeDetailId = null;
 let currentNodeDetailTab = "overview";
+let currentBridgeDetailId = null;
 let statusEventController = null;
 let statusEventConnected = false;
 let nodeVirtualFrame = 0;
@@ -124,7 +125,13 @@ let browserPageFilter = { node: "all", status: "all", search: "", group: "all" }
 const renderOverview = window.ProxyBridgePages.createOverviewRenderer({ $, appState, runningBridges, escapeHtml, formatLogTime, icon });
 const renderKernelPage = window.ProxyBridgePages.createKernelRenderer({ $, appState, browserEnabled, escapeHtml });
 const renderBrowserPage = window.ProxyBridgePages.createBrowserRenderer({ $, appState, browserPageFilter, browserUi, browserConfig, browserEnabled, remoteBrowserEnabled, escapeHtml, nodeById, safeRemoteBrowserUrl, formatRelativeTime, browserStatusLabel, uiCore });
-const renderNodes = window.ProxyBridgePages.createNodeRenderer({ $, appState, bridgeForNode, mostRecentBridgeForNode, browserEnabled, browserInstancesForNode, runningBrowserInstancesForNode, escapeHtml, icon, latencyCell, isNodeGroupCollapsed, groupAverageLatency, initials, filteredNodes, groupNodesBySubscription, renderSpeedTestTaskControls, updateBatchActionsBar, bindNodeCheckboxes, formatDuration, uiCore });
+const renderNodeList = window.ProxyBridgePages.createNodeRenderer({ activeNodeId: () => currentNodeDetailId, $, appState, bridgeForNode, mostRecentBridgeForNode, browserEnabled, browserInstancesForNode, runningBrowserInstancesForNode, escapeHtml, icon, latencyCell, isNodeGroupCollapsed, groupAverageLatency, initials, filteredNodes, groupNodesBySubscription, renderSpeedTestTaskControls, updateBatchActionsBar, bindNodeCheckboxes, formatDuration, uiCore });
+// 节点页是「列表 + 详情」布局：列表刷新后同步刷新右侧详情栏，保证运行状态和测速结果实时更新。
+function renderNodes() {
+  renderNodeList();
+  // 配置页签里有未保存的输入，刷新会清空它，所以只在其他页签跟随状态刷新。
+  if (currentNodeDetailId && currentNodeDetailTab !== "config" && !$("#nodeDetailDrawer")?.hidden) renderNodeDetailDrawer();
+}
 let currentPoolLinkFormat = "list_json";
 let poolLinksExpanded = null;
 let subscriptionPreviewSignature = "";
@@ -308,10 +315,25 @@ function nodeExitSummary(tests) {
 
 function renderNodeDetailDrawer() {
   const node = nodeById(currentNodeDetailId);
-  if (!node) return closeDrawer($("#nodeDetailDrawer"));
+  if (!node) return closeNodeDetail();
   const bridge = bridgeForNode(node.id);
   $("#nodeDetailTitle").textContent = node.name || "节点详情";
   $("#nodeDetailStatus").textContent = bridge ? `运行中 · :${bridge.port}` : "已停止";
+  $("#nodeDetailStatus").className = `status-pill ${bridge ? "is-ok" : "is-idle"}`;
+  $("#nodeDetailBadge").textContent = String(node.region_code || node.region || "UN").slice(0, 2).toUpperCase();
+  $("#nodeDetailMeta").textContent = [node.region || node.region_code, node.protocol, subscriptionNameForNode(node)].filter(Boolean).join(" · ");
+  const nodeAttr = `data-node="${escapeHtml(node.id)}"`;
+  const browserCount = browserEnabled() ? browserInstancesForNode(node.id).length : 0;
+  // 详情栏顶部的操作条承接原来每行末尾的按钮：启动 / 停止、复制地址、测速和浏览器入口。
+  const actionsHtml = `${bridge
+    ? `<button class="toolbar-button danger" data-action="stop" data-id="${escapeHtml(bridge.id)}">停止</button><details class="copy-menu"><summary class="toolbar-button">复制地址 ▾</summary><div><button type="button" data-action="copy" data-text="${escapeHtml(bridge.socks_url)}">SOCKS5 地址</button><button type="button" data-action="copy" data-text="${escapeHtml(bridge.http_url || bridge.socks_url)}">HTTP 地址</button><button type="button" data-action="copy" data-text="${escapeHtml(bridge.port)}">仅端口</button></div></details>`
+    : `<button class="primary-button" data-action="start" ${nodeAttr}>启动代理</button>`}<button class="toolbar-button" data-action="test" ${nodeAttr}>测速</button>${browserEnabled() ? `<button class="toolbar-button" data-action="launch-browser" ${nodeAttr}>新开浏览器</button><button class="toolbar-button" data-action="browser-records" ${nodeAttr}>浏览器记录${browserCount ? ` ${browserCount}` : ""}</button>` : ""}`;
+  const actions = $("#nodeDetailActions");
+  // 复制菜单展开时不重绘操作条，避免状态推送把菜单收起。
+  if (actions.dataset.html !== actionsHtml && !actions.querySelector("details[open]")) {
+    actions.innerHTML = actionsHtml;
+    actions.dataset.html = actionsHtml;
+  }
   const content = $("#nodeDrawerContent");
   const tests = appState.tests[node.id];
   const coreOptions = Array.isArray(node.core_options) && node.core_options.length ? node.core_options : [node.preferred_core || "sing-box"];
@@ -328,12 +350,47 @@ function renderNodeDetailDrawer() {
   });
 }
 
+// 宽窗口下节点详情是节点页右侧的常驻栏；窄窗口下退回为覆盖式抽屉。
+function nodeDetailIsPane() {
+  return window.matchMedia("(min-width: 981px)").matches;
+}
+
+function subscriptionNameForNode(node) {
+  const subscription = (appState.subscriptions || []).find((item) => item.id === node.subscription_id);
+  return subscription?.name || node.source || "";
+}
+
+// 直接切换行高亮：获得焦点的行会被列表的增量刷新保护而暂不重绘，不能只依赖重新渲染。
+function syncActiveNodeRow() {
+  document.querySelectorAll("#nodeRows tr.node-row").forEach((row) => row.classList.toggle("is-active", row.dataset.nodeId === currentNodeDetailId));
+}
+
+function closeNodeDetail() {
+  const hadSelection = currentNodeDetailId !== null;
+  currentNodeDetailId = null;
+  closeDrawer($("#nodeDetailDrawer"));
+  if (hadSelection) syncActiveNodeRow();
+}
+
 function openNodeDetail(nodeId, tab = "overview") {
   if (!nodeById(nodeId)) return;
+  if (appState.activeView !== "nodes") setActiveView("nodes");
   currentNodeDetailId = nodeId;
   currentNodeDetailTab = tab;
+  const drawer = $("#nodeDetailDrawer");
+  const dialog = drawer.querySelector(".detail-drawer");
   renderNodeDetailDrawer();
-  openDrawer($("#nodeDetailDrawer"));
+  if (nodeDetailIsPane()) {
+    // 常驻栏不是模态对话框：不抢焦点、不锁定页面。
+    dialog.setAttribute("role", "region");
+    dialog.removeAttribute("aria-modal");
+    drawer.hidden = false;
+  } else {
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    openDrawer(drawer);
+  }
+  syncActiveNodeRow();
   if (tab === "history") loadNodeHistory(nodeId).catch((error) => showToast(error.message, "error"));
 }
 
@@ -505,14 +562,8 @@ async function downloadLogExport(kind, format) {
   const disposition = response.headers.get("Content-Disposition") || "";
   const match = disposition.match(/filename="([A-Za-z0-9._-]+)"/);
   const filename = match?.[1] || `proxybridge-${kind}-logs.${format}`;
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  const outcome = await uiCore.saveExport(await response.blob(), filename);
+  if (outcome !== "cancelled") showToast(outcome === "saved" ? "日志已保存" : "日志导出已开始下载");
 }
 
 function showToast(message, kind = "ok", { duration } = {}) {
@@ -2725,6 +2776,7 @@ function renderSmartGateway() {
 
 function renderBridges() {
   const list = $("#bridgeList");
+  const detail = $("#bridgeDetail");
   const bridges = runningBridges();
   const count = $("#bridgesCount");
   if (count) count.textContent = `${bridges.length} 个运行中`;
@@ -2738,10 +2790,29 @@ function renderBridges() {
         <span>在「节点」里启动一个节点后，它会在这里显示为一张独立的端口卡片。同一端口同时支持 SOCKS5、HTTP 代理和 HTTPS CONNECT。</span>
       </div>
     `, { keyAttribute: "data-ui-key" });
+    if (detail) detail.hidden = true;
     return;
   }
 
+  // 三栏布局：中栏只列出代理，右栏显示所选代理的详情；所选代理停止后自动改选第一个。
+  if (!bridges.some((bridge) => bridge.id === currentBridgeDetailId)) currentBridgeDetailId = bridges[0].id;
   uiCore.patchKeyedHtml(list, bridges.map((bridge) => {
+    const healthError = bridge.health?.status === "error";
+    const active = bridge.id === currentBridgeDetailId;
+    return `
+      <button type="button" class="bridge-list-item ${active ? "is-active" : ""} ${healthError ? "is-unhealthy" : ""}" data-ui-key="bridge-item:${escapeHtml(bridge.id)}" data-action="select-bridge" data-id="${escapeHtml(bridge.id)}" aria-pressed="${active ? "true" : "false"}">
+        <span class="node-state-dot ${healthError ? "is-warn" : "is-ok"}" aria-hidden="true"></span>
+        <span class="bridge-list-text"><strong>${escapeHtml(bridge.node_name)}</strong><small>${escapeHtml(bridge.region || "-")} · ${escapeHtml(bridge.protocol || "-")} · ${escapeHtml(bridge.core || "-")}</small></span>
+        <span class="bridge-list-port">:${escapeHtml(bridge.port)}</span>
+      </button>
+    `;
+  }).join(""), { keyAttribute: "data-ui-key" });
+
+  if (!detail) return;
+  detail.hidden = false;
+  // 「更多复制格式」菜单展开时不重绘详情，避免状态推送把菜单收起。
+  if (detail.querySelector("details[open]") && detail.querySelector(`[data-bridge-id="${CSS.escape(currentBridgeDetailId)}"]`)) return;
+  uiCore.patchKeyedHtml(detail, bridges.filter((bridge) => bridge.id === currentBridgeDetailId).map((bridge) => {
     const endpoint = endpointParts(bridge.socks_url, bridge.port);
     const listenAddress = bridge.listen_host || endpoint.address;
     const healthError = bridge.health?.status === "error";
@@ -3893,7 +3964,7 @@ function renderBrowserConfigFingerprint(mode, instance) {
   const fp = mode === "create" ? {} : browserConfig.fingerprintOf(instance);
   const keep = mode === "batch";
   const value = (key, fallback = "") => escapeHtml(fp[key] ?? fallback);
-  const createDefaults = { platform: "auto", brand: "Chrome", hardware_concurrency: 0 };
+  const createDefaults = { platform: "auto", brand: "Chrome", hardware_concurrency: Number(appState.platform?.browser_default_hardware_concurrency || 0) };
   const current = (key) => mode === "create" ? createDefaults[key] : fp[key];
   const running = instance && ACTIVE_BROWSER_STATUS.includes(instance.status);
   const seed = mode === "edit"
@@ -4207,22 +4278,13 @@ async function deleteBrowserExtension(extensionId) {
   showToast("扩展已删除");
 }
 
-function downloadTextFile(filename, content, type = "text/plain") {
-  const blob = new Blob([content], { type: `${type};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 async function exportBrowserCookies(instanceId, format) {
   const result = await api("/api/browser/cookies/export", { instance_id: instanceId, format });
-  downloadTextFile(result.filename || browserConfig.cookieFileName(browserInstanceById(instanceId), format), result.content || "", format === "json" ? "application/json" : "text/plain");
-  showToast(`已导出 ${result.count} 条 Cookie`);
+  const filename = result.filename || browserConfig.cookieFileName(browserInstanceById(instanceId), format);
+  const type = format === "json" ? "application/json" : "text/plain";
+  const blob = new Blob([result.content || ""], { type: `${type};charset=utf-8` });
+  const outcome = await uiCore.saveExport(blob, filename);
+  if (outcome !== "cancelled") showToast(outcome === "saved" ? `已保存 ${result.count} 条 Cookie` : `Cookie 导出已开始下载（${result.count} 条）`);
 }
 
 async function importBrowserCookies(instanceId) {
@@ -4931,8 +4993,11 @@ async function handleAction(event) {
       await previewSubscriptionImport();
     } else if (action === "open-node-detail") {
       openNodeDetail(button.dataset.node);
+    } else if (action === "select-bridge") {
+      currentBridgeDetailId = button.dataset.id;
+      renderBridges();
     } else if (action === "close-node-drawer") {
-      closeDrawer($("#nodeDetailDrawer"));
+      closeNodeDetail();
     } else if (action === "toggle-node-favorite") {
       const node = nodeById(button.dataset.node);
       if (node) {
@@ -5252,7 +5317,6 @@ async function handleAction(event) {
       showToast("系统日志已清空");
     } else if (action === "export-logs") {
       await downloadLogExport(button.dataset.kind || "request", button.dataset.format || "json");
-      showToast("日志导出已开始下载");
     } else if (action === "reset-log-filters") {
       appState.logFilters.search = "";
       appState.logFilters.node = "all";
@@ -5709,7 +5773,13 @@ function bindEvents() {
     if (currentNodeDetailTab === "history") loadNodeHistory(currentNodeDetailId).catch((error) => showToast(error.message, "error"));
   }));
   $("#subscriptionDrawer")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) closeDrawer(event.currentTarget); });
-  $("#nodeDetailDrawer")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) closeDrawer(event.currentTarget); });
+  $("#nodeDetailDrawer")?.addEventListener("click", (event) => { if (event.target === event.currentTarget && !nodeDetailIsPane()) closeNodeDetail(); });
+  // 点击列表行的空白处即选中该节点；复选框、收藏和出口 IP 等控件保持各自的行为。
+  $("#nodeRows")?.addEventListener("click", (event) => {
+    if (event.target.closest("button, input, label, a, summary, details")) return;
+    const row = event.target.closest("tr.node-row");
+    if (row?.dataset.nodeId) openNodeDetail(row.dataset.nodeId, currentNodeDetailId === row.dataset.nodeId ? currentNodeDetailTab : "overview");
+  });
   $("#confirmDialog")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) finishConfirmation(false); });
   $("#batchStartResultDialog")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) closeBatchStartResults(); });
   $("#commandPalette")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) closeCommandPalette(); });
@@ -5918,6 +5988,16 @@ function bindEvents() {
     if (event.target === event.currentTarget) closeKernelReleases();
   });
   $("#browserConfigForm").addEventListener("submit", submitBrowserConfig);
+  $("#browserConfigForm").addEventListener("change", (event) => {
+    // 新建时预选的本机核心数只适用于伪装成本机系统；改成其他系统后恢复「随种子」。
+    if (browserConfigState?.mode !== "create" || event.target.name !== "platform") return;
+    const cores = event.currentTarget.elements.hardware_concurrency;
+    const hostCores = String(appState.platform?.browser_default_hardware_concurrency || 0);
+    if (!cores || hostCores === "0") return;
+    const hostPlatform = ["auto", "macos"].includes(event.target.value);
+    if (!hostPlatform && cores.value === hostCores) cores.value = "0";
+    else if (hostPlatform && cores.value === "0") cores.value = hostCores;
+  });
   $("#browserConfigTabs").addEventListener("click", (event) => {
     const tab = event.target.closest("[data-config-tab]");
     if (tab) setBrowserConfigTab(tab.dataset.configTab);
@@ -5987,7 +6067,7 @@ function bindEvents() {
       return;
     }
     if (event.key === "Escape" && !$("#nodeDetailDrawer").hidden) {
-      closeDrawer($("#nodeDetailDrawer"));
+      closeNodeDetail();
       return;
     }
     if (event.key === "Escape" && !$("#subscriptionDrawer").hidden) {

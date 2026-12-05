@@ -324,6 +324,11 @@ FINGERPRINT_CHROMIUM_CACHE: dict[str, Any] = {"key": None, "path": None, "checke
 # 节点出口 IP 查询缓存：键为节点 ID，值含时区/国家与单调时钟时间。启动前按出口匹配时区
 # 与语言时复用，避免批量启动时重复访问 ipwho.is；默认 10 分钟内有效。
 EXIT_LOCALE_CACHE_TTL = 600.0
+# 浏览器出口查询超时（秒）。启动前的查询会阻塞开窗，所以比原来的 10 秒更短：
+# ipwho.is（带时区）限时 5 秒，失败后改用 Cloudflare trace（只有 IP 与国家），两个地址合计限时 3 秒；
+# 都失败时再用最近一次测速记录的出口地区，最后才回退节点地区表。
+BROWSER_EXIT_LOOKUP_TIMEOUT = 5.0
+BROWSER_LAUNCH_EXIT_FALLBACK_TIMEOUT = 3.0
 EXIT_LOCALE_CACHE: dict[str, dict[str, Any]] = {}
 EXIT_LOCALE_CACHE_LOCK = threading.Lock()
 # 节点列表「出口 IP」：入口地址可能只是中转，测速成功后经同一临时 SOCKS5 端口查询节点真实出口。
@@ -1844,6 +1849,26 @@ def browser_instance_profile_path(node_id: str, instance_id: str, legacy: bool =
     return browser_node_profile_root(node_id) / instance_id
 
 
+def browser_instance_profile_root(instance: dict[str, Any]) -> Path:
+    """返回记录实际使用的 Profile 根目录；启动、调试端口发现等所有读写都必须走这里，保证路径一致。
+
+    状态里保存的是绝对路径。数据目录被搬迁或拷贝后旧路径不再属于当前数据目录，
+    此时按节点 ID 与实例 ID 重新计算，避免浏览器继续把数据写到旧目录。
+    """
+    node_id = str(instance.get("node_id") or "")
+    instance_id = str(instance.get("id") or "")
+    expected = browser_instance_profile_path(node_id, instance_id, legacy=bool(instance.get("legacy")))
+    stored = str(instance.get("profile_path") or "")
+    if not stored:
+        return expected
+    try:
+        profiles_root = browser_profiles_root().resolve(strict=False)
+        resolved = Path(stored).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return expected
+    return Path(stored) if profiles_root in resolved.parents else expected
+
+
 def is_legacy_browser_profile(profile_path: Path) -> bool:
     # 旧版本把 Default 目录直接放在节点目录下;新版本的 Default 位于实例子目录内。
     return (profile_path / "Default").exists() or (profile_path / "Local State").exists()
@@ -1925,11 +1950,30 @@ def default_browser_instance_options() -> dict[str, Any]:
     }
 
 
+def host_matched_hardware_concurrency(fingerprint: Any) -> int:
+    """macOS 上新建记录的 CPU 核心数默认值；返回 0 表示保持「由种子派生」。
+
+    fingerprint-chromium 在 macOS 上仍暴露真实显卡型号（如 Apple M4），种子派生的核心数
+    可能是 24、32 这类该芯片不存在的值，容易被判定为伪造。伪装成 macOS 时改为跟随本机核心数。
+    """
+    if fingerprint_platform_token() != "macos" or not isinstance(fingerprint, dict):
+        return 0
+    if browser_fingerprint.resolve_platform(fingerprint, "macos") != "macos":
+        return 0
+    if safe_int(fingerprint.get("hardware_concurrency"), 0):
+        return 0
+    cores = os.cpu_count() or 0
+    return cores if cores in browser_fingerprint.HARDWARE_CONCURRENCY_CHOICES else 0
+
+
 def create_browser_instance_record(
     state: dict[str, Any],
     node_id: str,
     options: dict[str, Any] | None = None,
+    *,
+    match_host_cores: bool = True,
 ) -> dict[str, Any]:
+    """生成新记录。match_host_cores 为 False 表示调用方明确选择了 CPU 核心数（含「随种子」），不再改写。"""
     existing_ids = {str(item.get("id") or "") for item in state.get("browser_instances", [])}
     instance_id = new_browser_instance_id(node_id)
     while instance_id in existing_ids:
@@ -1937,6 +1981,12 @@ def create_browser_instance_record(
     profile_path = browser_instance_profile_path(node_id, instance_id)
     remote_worker = remote_browser_feature_enabled()
     created_at = now_ts()
+    record_options = {**default_browser_instance_options(), **(options or {})}
+    matched_cores = (
+        host_matched_hardware_concurrency(record_options.get("fingerprint")) if match_host_cores else 0
+    )
+    if matched_cores:
+        record_options["fingerprint"] = {**record_options["fingerprint"], "hardware_concurrency": matched_cores}
     return {
         "id": instance_id,
         "node_id": node_id,
@@ -1962,8 +2012,7 @@ def create_browser_instance_record(
         # Chromium Profile 在桌面进程与 Docker worker 间保持同一布局；Selkies
         # TLS/认证运行文件由 worker 匿名卷承载，不写入这个同步目录。
         "profile_layout": "native-v1",
-        **default_browser_instance_options(),
-        **(options or {}),
+        **record_options,
     }
 
 
@@ -2077,7 +2126,7 @@ def normalize_browser_instances(state: dict[str, Any]) -> None:
                 "label": label,
                 "status": status,
                 "profile_path": str(
-                    record.get("profile_path") or browser_instance_profile_path(node_id, instance_id, legacy)
+                    browser_instance_profile_root({**record, "id": instance_id, "node_id": node_id, "legacy": legacy})
                 ),
                 "fingerprint_seed": safe_int(
                     record.get("fingerprint_seed"), browser_instance_seed(node_id, instance_id, legacy)
@@ -2238,8 +2287,13 @@ def create_browser_instances(payload: dict[str, Any]) -> dict[str, Any]:
             base = default_browser_instance_options()
             options_patch = validate_browser_options_patch(payload, base, batch=count > 1)
             created: list[dict[str, Any]] = []
+            submitted_fingerprint = payload.get("fingerprint")
+            # 表单明确提交了核心数（0 即「随种子」）时尊重用户选择；未提交才使用本机默认值。
+            explicit_cores = isinstance(submitted_fingerprint, dict) and "hardware_concurrency" in submitted_fingerprint
             for _ in range(count):
-                record = create_browser_instance_record(state, node_id, {**base, **options_patch})
+                record = create_browser_instance_record(
+                    state, node_id, {**base, **options_patch}, match_host_cores=not explicit_cores
+                )
                 if count > 1 or "name" not in options_patch:
                     record["name"] = next_browser_instance_name(state, node_id)
                 state["browser_instances"].append(record)
@@ -4976,6 +5030,14 @@ def _status_payload(
                 "os": host_os_token(),
                 "arch": host_arch_token(),
                 "fingerprint_platform": fingerprint_platform_token() if browser_enabled else None,
+                # 新建浏览器记录时 CPU 核心数的推荐默认值；0 表示沿用「随种子」。仅 macOS 上跟随本机核心数。
+                "browser_default_hardware_concurrency": (
+                    host_matched_hardware_concurrency(
+                        browser_fingerprint.recommended_fingerprint_config(fingerprint_platform_token())
+                    )
+                    if browser_enabled
+                    else 0
+                ),
                 "work_root": str(WORK_ROOT),
                 "shell_mode": runtime_mode(),
             },
@@ -8596,7 +8658,7 @@ def _run_browser_launch(
 
     instance_id = str(instance["id"])
     legacy = bool(instance.get("legacy"))
-    profile_root = Path(str(instance.get("profile_path") or browser_instance_profile_path(node_id, instance_id, legacy)))
+    profile_root = browser_instance_profile_root(instance)
     profile_path = (
         profile_root / "chromium-profile"
         if instance.get("profile_layout") == "remote-worker-v1"
@@ -8749,7 +8811,7 @@ def _run_browser_launch(
 
 def lookup_browser_exit(port: int) -> dict[str, str]:
     # 只经对应本地 HTTP CONNECT 代理访问出口服务；连接失败不回退直连。
-    connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=10,
+    connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=BROWSER_EXIT_LOOKUP_TIMEOUT,
                                              context=ssl.create_default_context())
     connection.set_tunnel("ipwho.is", 443)
     try:
@@ -8809,10 +8871,47 @@ def browser_launch_exit_locale(node_id: str, port: int, config: dict[str, Any]) 
         try:
             info = lookup_browser_exit(port)
         except Exception as exc:
-            log_event(f"启动前出口查询失败，时区/语言改用节点地区：{exc}", level="warn", category="浏览器")
-            return None
+            # 备用结果不写缓存：启动后的出口自检仍会重新查询真实出口。
+            info = fallback_browser_exit_lookup(node_id, port, exc)
+            return exit_locale_from_lookup(info) if info else None
         cache_exit_lookup(node_id, info)
     return exit_locale_from_lookup(info)
+
+
+def fallback_browser_exit_lookup(node_id: str, port: int, primary_error: Exception) -> dict[str, Any] | None:
+    """ipwho.is 不可用时的备用出口来源：先查 Cloudflare trace，再用最近一次测速记录的出口地区。"""
+    fallback_error: Exception | str = "备用服务未返回地区"
+    # 两个 trace 地址（IPv4 与双栈，后者覆盖仅有 IPv6 出口的节点）共用一个时间预算，避免拖长启动。
+    deadline = time.monotonic() + BROWSER_LAUNCH_EXIT_FALLBACK_TIMEOUT
+    for host, path, kind in NODE_EXIT_LOOKUP_ENDPOINTS:
+        remaining = deadline - time.monotonic()
+        if kind != "trace" or remaining <= 0.2:
+            continue
+        try:
+            info = parse_exit_lookup(kind, socks5_https_get(port, host, path, remaining))
+        except Exception as exc:
+            fallback_error = exc
+            continue
+        if info.get("region_code"):
+            log_event(f"启动前出口查询改用备用服务 {host}：{primary_error}", level="warn", category="浏览器")
+            return info
+    with STATE_LOCK:
+        test_record = load_state()["tests"].get(node_id)
+    recorded = test_record.get("exit") if isinstance(test_record, dict) else None
+    code = str(recorded.get("region_code") or "").upper() if isinstance(recorded, dict) else ""
+    if re.fullmatch(r"[A-Z]{2}", code) and code in REGION_CATALOG:
+        log_event(
+            f"启动前出口查询失败，时区/语言改用测速记录的出口地区 {code}：{primary_error}；{fallback_error}",
+            level="warn",
+            category="浏览器",
+        )
+        return {"ip": str(recorded.get("ip") or ""), "region_code": code}
+    log_event(
+        f"启动前出口查询失败，时区/语言改用节点地区：{primary_error}；{fallback_error}",
+        level="warn",
+        category="浏览器",
+    )
+    return None
 
 
 def check_browser_exit(instance_id: str, generation: tuple[Any, ...]) -> None:
@@ -8871,7 +8970,7 @@ def browser_cdp_endpoint(instance: dict[str, Any]) -> tuple[int, str] | None:
     instance_id = str(instance.get("id") or "")
     if not node_id or not instance_id:
         return None
-    profile_root = browser_instance_profile_path(node_id, instance_id, legacy=bool(instance.get("legacy")))
+    profile_root = browser_instance_profile_root(instance)
     profile_path = (
         profile_root / "chromium-profile" if instance.get("profile_layout") == "remote-worker-v1" else profile_root
     )
