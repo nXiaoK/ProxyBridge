@@ -156,6 +156,105 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         self.assertIn("--timezone=America/Los_Angeles", legacy_command)
         self.assertIn("--fingerprint=1234", legacy_command)
 
+    def test_moved_data_directory_rebases_profile_path_for_launch_and_cdp(self) -> None:
+        # 状态文件来自另一个数据目录时，启动与调试端口发现必须落在当前数据目录的同一路径。
+        self.install_stub_kernel()
+        stale = app.WORK_ROOT.parent / "old-work" / "browser_profiles" / "x" / "record-1"
+        self.save_state_with(
+            nodes=[{"id": "node-us", "name": "US", "region": "美国", "protocol": "vless"}],
+            instances=[
+                {
+                    "id": "record-1",
+                    "node_id": "node-us",
+                    "name": "记录",
+                    "status": "stopped",
+                    "profile_path": str(stale),
+                    "cdp_enabled": True,
+                    "fingerprint": {},
+                }
+            ],
+        )
+        expected = app.browser_instance_profile_path("node-us", "record-1")
+        self.assertEqual(app.load_state()["browser_instances"][0]["profile_path"], str(expected))
+        command = self.launch("record-1", lambda _port: {"ip": "1.1.1.1", "region_code": "US"})
+        self.assertIn(f"--user-data-dir={expected}", command)
+        self.assertFalse(stale.exists())
+        (expected / "DevToolsActivePort").write_text(
+            "45678\n/devtools/browser/0123abcd-0123-abcd-0123-abcdef012345\n", encoding="utf-8"
+        )
+        record = app.load_state()["browser_instances"][0]
+        self.assertEqual(
+            app.browser_cdp_endpoint(record),
+            (45678, "/devtools/browser/0123abcd-0123-abcd-0123-abcdef012345"),
+        )
+
+    def test_macos_new_records_follow_host_cpu_cores(self) -> None:
+        state = app.empty_state()
+        with mock.patch.object(app, "host_os_token", return_value="darwin"), mock.patch.object(
+            app.os, "cpu_count", return_value=10
+        ):
+            record = app.create_browser_instance_record(state, "node-us")
+            windows = app.create_browser_instance_record(
+                state, "node-us", {"fingerprint": {**record["fingerprint"], "platform": "windows", "hardware_concurrency": 0}}
+            )
+            explicit = app.create_browser_instance_record(
+                state, "node-us", {"fingerprint": {**record["fingerprint"], "hardware_concurrency": 8}}
+            )
+        self.assertEqual(record["fingerprint"]["hardware_concurrency"], 10)
+        self.assertEqual(windows["fingerprint"]["hardware_concurrency"], 0)
+        self.assertEqual(explicit["fingerprint"]["hardware_concurrency"], 8)
+        # 表单明确提交「随种子」(0) 时不改写。
+        app.save_state({**app.empty_state(), "nodes": [{"id": "node-us", "name": "US", "region": "美国", "protocol": "vless"}]})
+        with mock.patch.object(app, "host_os_token", return_value="darwin"), mock.patch.object(
+            app.os, "cpu_count", return_value=10
+        ):
+            seeded = app.create_browser_instances({"node_id": "node-us", "fingerprint": {"hardware_concurrency": 0}})
+            defaulted = app.create_browser_instances({"node_id": "node-us"})
+        self.assertEqual(seeded["instances"][0]["fingerprint"]["hardware_concurrency"], 0)
+        self.assertEqual(defaulted["instances"][0]["fingerprint"]["hardware_concurrency"], 10)
+        with mock.patch.object(app, "host_os_token", return_value="linux"), mock.patch.object(
+            app.os, "cpu_count", return_value=10
+        ):
+            linux = app.create_browser_instance_record(state, "node-us")
+        self.assertEqual(linux["fingerprint"]["hardware_concurrency"], 0)
+
+    def test_exit_lookup_failure_falls_back_to_trace_then_recorded_exit(self) -> None:
+        self.install_stub_kernel()
+        state = app.empty_state()
+        state["nodes"] = [{"id": "node-us", "name": "US", "region": "美国", "protocol": "vless"}]
+        with mock.patch.object(app, "host_os_token", return_value="linux"):
+            first = app.create_browser_instance_record(state, "node-us")
+            second = app.create_browser_instance_record(state, "node-us")
+            third = app.create_browser_instance_record(state, "node-us")
+        state["browser_instances"] = [first, second, third]
+        app.save_state(state)
+
+        def offline(_port: int) -> dict[str, str]:
+            raise OSError("offline")
+
+        with mock.patch.object(app, "host_os_token", return_value="linux"):
+            # 第一个 trace 地址（仅 IPv4）失败后，由双栈地址给出出口地区。
+            trace = mock.Mock(side_effect=[OSError("no ipv4"), b"ip=2001:db8::9\nloc=JP\n"])
+            with mock.patch.object(app, "socks5_https_get", trace):
+                command = self.launch(first["id"], offline)
+            self.assertEqual(trace.call_count, 2)
+            self.assertIn("--timezone=Asia/Tokyo", command)
+            self.assertIn("--lang=ja-JP", command)
+
+            with mock.patch.object(app, "socks5_https_get", side_effect=OSError("offline")):
+                command = self.launch(second["id"], offline)
+                self.assertIn("--timezone=America/Los_Angeles", command)
+                record = next(item for item in app.load_state()["browser_instances"] if item["id"] == second["id"])
+                self.assertEqual(record["runtime_locale"]["timezone_source"], "region_fallback")
+
+                state = app.load_state()
+                state["tests"]["node-us"] = {"ok": True, "exit": {"ip": "203.0.113.9", "region_code": "JP"}}
+                app.save_state(state)
+                command = self.launch(third["id"], offline)
+            self.assertIn("--timezone=Asia/Tokyo", command)
+            record = next(item for item in app.load_state()["browser_instances"] if item["id"] == third["id"])
+            self.assertEqual(record["runtime_locale"]["timezone_source"], "exit_ip")
+
     def test_macos_new_records_use_exit_language_and_skip_detectable_spoofing(self) -> None:
         self.install_stub_kernel()
         state = app.empty_state()

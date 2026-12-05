@@ -3964,7 +3964,7 @@ function renderBrowserConfigFingerprint(mode, instance) {
   const fp = mode === "create" ? {} : browserConfig.fingerprintOf(instance);
   const keep = mode === "batch";
   const value = (key, fallback = "") => escapeHtml(fp[key] ?? fallback);
-  const createDefaults = { platform: "auto", brand: "Chrome", hardware_concurrency: 0 };
+  const createDefaults = { platform: "auto", brand: "Chrome", hardware_concurrency: Number(appState.platform?.browser_default_hardware_concurrency || 0) };
   const current = (key) => mode === "create" ? createDefaults[key] : fp[key];
   const running = instance && ACTIVE_BROWSER_STATUS.includes(instance.status);
   const seed = mode === "edit"
