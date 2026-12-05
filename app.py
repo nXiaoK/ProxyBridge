@@ -325,7 +325,7 @@ FINGERPRINT_CHROMIUM_CACHE: dict[str, Any] = {"key": None, "path": None, "checke
 # 与语言时复用，避免批量启动时重复访问 ipwho.is；默认 10 分钟内有效。
 EXIT_LOCALE_CACHE_TTL = 600.0
 # 浏览器出口查询超时（秒）。启动前的查询会阻塞开窗，所以比原来的 10 秒更短：
-# ipwho.is（带时区）限时 5 秒，失败后改用 Cloudflare trace（只有 IP 与国家）限时 3 秒；
+# ipwho.is（带时区）限时 5 秒，失败后改用 Cloudflare trace（只有 IP 与国家），两个地址合计限时 3 秒；
 # 都失败时再用最近一次测速记录的出口地区，最后才回退节点地区表。
 BROWSER_EXIT_LOOKUP_TIMEOUT = 5.0
 BROWSER_LAUNCH_EXIT_FALLBACK_TIMEOUT = 3.0
@@ -1970,7 +1970,10 @@ def create_browser_instance_record(
     state: dict[str, Any],
     node_id: str,
     options: dict[str, Any] | None = None,
+    *,
+    match_host_cores: bool = True,
 ) -> dict[str, Any]:
+    """生成新记录。match_host_cores 为 False 表示调用方明确选择了 CPU 核心数（含「随种子」），不再改写。"""
     existing_ids = {str(item.get("id") or "") for item in state.get("browser_instances", [])}
     instance_id = new_browser_instance_id(node_id)
     while instance_id in existing_ids:
@@ -1979,7 +1982,9 @@ def create_browser_instance_record(
     remote_worker = remote_browser_feature_enabled()
     created_at = now_ts()
     record_options = {**default_browser_instance_options(), **(options or {})}
-    matched_cores = host_matched_hardware_concurrency(record_options.get("fingerprint"))
+    matched_cores = (
+        host_matched_hardware_concurrency(record_options.get("fingerprint")) if match_host_cores else 0
+    )
     if matched_cores:
         record_options["fingerprint"] = {**record_options["fingerprint"], "hardware_concurrency": matched_cores}
     return {
@@ -2282,8 +2287,13 @@ def create_browser_instances(payload: dict[str, Any]) -> dict[str, Any]:
             base = default_browser_instance_options()
             options_patch = validate_browser_options_patch(payload, base, batch=count > 1)
             created: list[dict[str, Any]] = []
+            submitted_fingerprint = payload.get("fingerprint")
+            # 表单明确提交了核心数（0 即「随种子」）时尊重用户选择；未提交才使用本机默认值。
+            explicit_cores = isinstance(submitted_fingerprint, dict) and "hardware_concurrency" in submitted_fingerprint
             for _ in range(count):
-                record = create_browser_instance_record(state, node_id, {**base, **options_patch})
+                record = create_browser_instance_record(
+                    state, node_id, {**base, **options_patch}, match_host_cores=not explicit_cores
+                )
                 if count > 1 or "name" not in options_patch:
                     record["name"] = next_browser_instance_name(state, node_id)
                 state["browser_instances"].append(record)
@@ -5020,6 +5030,14 @@ def _status_payload(
                 "os": host_os_token(),
                 "arch": host_arch_token(),
                 "fingerprint_platform": fingerprint_platform_token() if browser_enabled else None,
+                # 新建浏览器记录时 CPU 核心数的推荐默认值；0 表示沿用「随种子」。仅 macOS 上跟随本机核心数。
+                "browser_default_hardware_concurrency": (
+                    host_matched_hardware_concurrency(
+                        browser_fingerprint.recommended_fingerprint_config(fingerprint_platform_token())
+                    )
+                    if browser_enabled
+                    else 0
+                ),
                 "work_root": str(WORK_ROOT),
                 "shell_mode": runtime_mode(),
             },
@@ -8862,17 +8880,21 @@ def browser_launch_exit_locale(node_id: str, port: int, config: dict[str, Any]) 
 
 def fallback_browser_exit_lookup(node_id: str, port: int, primary_error: Exception) -> dict[str, Any] | None:
     """ipwho.is 不可用时的备用出口来源：先查 Cloudflare trace，再用最近一次测速记录的出口地区。"""
-    host, path, kind = NODE_EXIT_LOOKUP_ENDPOINTS[0]
-    try:
-        info = parse_exit_lookup(
-            kind, socks5_https_get(port, host, path, BROWSER_LAUNCH_EXIT_FALLBACK_TIMEOUT)
-        )
+    fallback_error: Exception | str = "备用服务未返回地区"
+    # 两个 trace 地址（IPv4 与双栈，后者覆盖仅有 IPv6 出口的节点）共用一个时间预算，避免拖长启动。
+    deadline = time.monotonic() + BROWSER_LAUNCH_EXIT_FALLBACK_TIMEOUT
+    for host, path, kind in NODE_EXIT_LOOKUP_ENDPOINTS:
+        remaining = deadline - time.monotonic()
+        if kind != "trace" or remaining <= 0.2:
+            continue
+        try:
+            info = parse_exit_lookup(kind, socks5_https_get(port, host, path, remaining))
+        except Exception as exc:
+            fallback_error = exc
+            continue
         if info.get("region_code"):
             log_event(f"启动前出口查询改用备用服务 {host}：{primary_error}", level="warn", category="浏览器")
             return info
-        fallback_error: Exception | str = "备用服务未返回地区"
-    except Exception as exc:
-        fallback_error = exc
     with STATE_LOCK:
         test_record = load_state()["tests"].get(node_id)
     recorded = test_record.get("exit") if isinstance(test_record, dict) else None

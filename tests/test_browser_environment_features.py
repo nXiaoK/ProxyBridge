@@ -203,6 +203,15 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         self.assertEqual(record["fingerprint"]["hardware_concurrency"], 10)
         self.assertEqual(windows["fingerprint"]["hardware_concurrency"], 0)
         self.assertEqual(explicit["fingerprint"]["hardware_concurrency"], 8)
+        # 表单明确提交「随种子」(0) 时不改写。
+        app.save_state({**app.empty_state(), "nodes": [{"id": "node-us", "name": "US", "region": "美国", "protocol": "vless"}]})
+        with mock.patch.object(app, "host_os_token", return_value="darwin"), mock.patch.object(
+            app.os, "cpu_count", return_value=10
+        ):
+            seeded = app.create_browser_instances({"node_id": "node-us", "fingerprint": {"hardware_concurrency": 0}})
+            defaulted = app.create_browser_instances({"node_id": "node-us"})
+        self.assertEqual(seeded["instances"][0]["fingerprint"]["hardware_concurrency"], 0)
+        self.assertEqual(defaulted["instances"][0]["fingerprint"]["hardware_concurrency"], 10)
         with mock.patch.object(app, "host_os_token", return_value="linux"), mock.patch.object(
             app.os, "cpu_count", return_value=10
         ):
@@ -224,8 +233,11 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
             raise OSError("offline")
 
         with mock.patch.object(app, "host_os_token", return_value="linux"):
-            with mock.patch.object(app, "socks5_https_get", return_value=b"ip=203.0.113.9\nloc=JP\n"):
+            # 第一个 trace 地址（仅 IPv4）失败后，由双栈地址给出出口地区。
+            trace = mock.Mock(side_effect=[OSError("no ipv4"), b"ip=2001:db8::9\nloc=JP\n"])
+            with mock.patch.object(app, "socks5_https_get", trace):
                 command = self.launch(first["id"], offline)
+            self.assertEqual(trace.call_count, 2)
             self.assertIn("--timezone=Asia/Tokyo", command)
             self.assertIn("--lang=ja-JP", command)
 
