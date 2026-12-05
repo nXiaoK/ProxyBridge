@@ -1535,7 +1535,8 @@ tbody tr.node-group-header td {
 }
 .last-session-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: var(--text-primary); font-size: var(--font-size-sm); }
 .last-session-head span { color: var(--text-tertiary); font-size: var(--font-size-xs); }
-.last-session-list { display: flex; max-height: 320px; flex-direction: column; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+/* 列表高度随窗口收缩，保证矮窗口里底部的「全部开启」仍在可视范围内。 */
+.last-session-list { display: flex; max-height: min(320px, max(96px, calc(100vh - 220px))); flex-direction: column; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
 .last-session-item { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 8px 0; border-top: 0.5px solid var(--separator); }
 .last-session-item.is-missing { opacity: 0.55; }
 .last-session-region { display: inline-flex; flex: 0 0 34px; height: 24px; align-items: center; justify-content: center; border-radius: var(--radius-sm); background: var(--bg-hover); color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: 600; }
