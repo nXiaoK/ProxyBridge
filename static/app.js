@@ -505,14 +505,8 @@ async function downloadLogExport(kind, format) {
   const disposition = response.headers.get("Content-Disposition") || "";
   const match = disposition.match(/filename="([A-Za-z0-9._-]+)"/);
   const filename = match?.[1] || `proxybridge-${kind}-logs.${format}`;
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  const outcome = await uiCore.saveExport(await response.blob(), filename);
+  if (outcome !== "cancelled") showToast(outcome === "saved" ? "日志已保存" : "日志导出已开始下载");
 }
 
 function showToast(message, kind = "ok", { duration } = {}) {
@@ -4207,22 +4201,13 @@ async function deleteBrowserExtension(extensionId) {
   showToast("扩展已删除");
 }
 
-function downloadTextFile(filename, content, type = "text/plain") {
-  const blob = new Blob([content], { type: `${type};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 async function exportBrowserCookies(instanceId, format) {
   const result = await api("/api/browser/cookies/export", { instance_id: instanceId, format });
-  downloadTextFile(result.filename || browserConfig.cookieFileName(browserInstanceById(instanceId), format), result.content || "", format === "json" ? "application/json" : "text/plain");
-  showToast(`已导出 ${result.count} 条 Cookie`);
+  const filename = result.filename || browserConfig.cookieFileName(browserInstanceById(instanceId), format);
+  const type = format === "json" ? "application/json" : "text/plain";
+  const blob = new Blob([result.content || ""], { type: `${type};charset=utf-8` });
+  const outcome = await uiCore.saveExport(blob, filename);
+  if (outcome !== "cancelled") showToast(outcome === "saved" ? `已保存 ${result.count} 条 Cookie` : `Cookie 导出已开始下载（${result.count} 条）`);
 }
 
 async function importBrowserCookies(instanceId) {
@@ -5252,7 +5237,6 @@ async function handleAction(event) {
       showToast("系统日志已清空");
     } else if (action === "export-logs") {
       await downloadLogExport(button.dataset.kind || "request", button.dataset.format || "json");
-      showToast("日志导出已开始下载");
     } else if (action === "reset-log-filters") {
       appState.logFilters.search = "";
       appState.logFilters.node = "all";
