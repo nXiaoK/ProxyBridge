@@ -121,7 +121,9 @@ jobs:
   build-macos:
     name: Build macOS arm64 app
     needs: [metadata, verify]
-    runs-on: macos-14
+    # macos-14 镜像已被 GitHub 下线（报 configuration not supported），改用与 CI 相同的 macos-latest（arm64）；
+    # 最低系统版本由 scripts/build_menubar_app.sh 的 SWIFT_TARGET（macOS 13）决定，不随 Runner 版本变化。
+    runs-on: macos-latest
     # 轻量版与完整版各构建一次，完整版还需下载约 180 MB 官方安装包。
     timeout-minutes: 50
     steps:
