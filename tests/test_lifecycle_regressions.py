@@ -55,6 +55,12 @@ class LifecycleRegressionTests(unittest.TestCase):
             shutdown_signal_claimed is not None and shutdown_signal_claimed.is_set()
         )
 
+        # 测速成功后的出口查询会连接测试中并不存在的本地端口；Windows 上连接被拒约需 2 秒，
+        # 会打乱依赖时序的并发测试，因此统一模拟为立即失败（不影响测速结论）。
+        exit_lookup_patch = mock.patch.object(app, "socks5_exit_lookup", side_effect=OSError("offline"))
+        exit_lookup_patch.start()
+        self.addCleanup(exit_lookup_patch.stop)
+
         root = Path(self._temp_dir.name)
         app.WORK_ROOT = root / "work"
         app.RUNTIME_ROOT = app.WORK_ROOT / "runtime"
