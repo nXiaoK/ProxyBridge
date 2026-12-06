@@ -7546,8 +7546,9 @@ def windows_port_may_be_shadowed(port: int, listen_host: str = LOCAL_PROXY_LISTE
     结果偏保守（只监听在其他网卡地址上的程序也会触发），需要准确结论时再查监听表。
     """
     exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-    if os.name != "nt" or exclusive is None or listen_host == "0.0.0.0":
+    if os.name != "nt" or exclusive is None:
         return False
+    # listen_host 为 0.0.0.0 时同样要查：普通的通配绑定在别的程序只占着某个网卡地址时也会成功。
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
             s.setsockopt(socket.SOL_SOCKET, exclusive, 1)

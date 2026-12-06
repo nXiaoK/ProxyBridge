@@ -1440,7 +1440,7 @@ class ParserTests(unittest.TestCase):
             bound_socket.bind.assert_called_once_with(("0.0.0.0", 21500))
             bound_socket.bind.side_effect = OSError("in use")
             self.assertTrue(app.windows_port_may_be_shadowed(21500))
-            self.assertFalse(app.windows_port_may_be_shadowed(21500, "0.0.0.0"))
+            self.assertTrue(app.windows_port_may_be_shadowed(21500, "0.0.0.0"))
             # 连续两个端口被 0.0.0.0 上的程序占用：临时端口要跳过它们。
             with (
                 mock.patch.object(app, "is_port_free", return_value=True),
