@@ -7531,16 +7531,30 @@ def remembered_port_for_node(state: dict[str, Any], node_id: str) -> int | None:
 
 def is_port_free(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-        if os.name == "nt" and exclusive is not None:
-            # Windows 默认允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，
-            # 普通绑定探测发现不了这种占用；独占绑定会失败，从而把它识别出来。
-            s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
         try:
             s.bind((listen_host, port))
         except OSError:
             return False
     return True
+
+
+def windows_port_may_be_shadowed(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
+    """Windows 上判断是否可能有别的程序在其他地址（尤其 0.0.0.0）上占着同一端口。
+
+    Windows 允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，is_port_free 发现不了。
+    这里对 0.0.0.0 做一次独占绑定：只要该端口在任何地址上被占用就会失败。
+    结果偏保守（只监听在其他网卡地址上的程序也会触发），需要准确结论时再查监听表。
+    """
+    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    if os.name != "nt" or exclusive is None or listen_host == "0.0.0.0":
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return True
+    return False
 
 
 def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
@@ -7549,7 +7563,7 @@ def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PRO
     POSIX 上代理停止后，旧连接的残留会让不带 SO_REUSEADDR 的绑定失败一段时间，
     而代理监听器（Socks5LogProxy.start）带 SO_REUSEADDR，仍能立即绑定。
     只有“本机没有程序在监听该端口”且“按监听器的方式能绑定”同时成立才返回 True。
-    Windows 上独占绑定探测在旧连接残留期间同样会失败，那里改查系统监听表：
+    Windows 上（包括 windows_port_may_be_shadowed 报告可能被占用时）改查系统监听表：
     没有任何程序（包括本程序的其他节点）在与 listen_host 重叠的地址上监听该端口，
     并且普通绑定能成功（排除系统保留端口），才不算占用。
     """
@@ -7591,6 +7605,8 @@ def next_free_port(
             if listen_host == LOCAL_PROXY_LISTEN_HOST
             else is_port_free(port, listen_host)
         )
+        if free and windows_port_may_be_shadowed(port, listen_host):
+            free = port_only_held_by_closed_connections(port, listen_host)
         if free:
             return port
     raise RuntimeError("没有可用的本地端口")
@@ -8180,7 +8196,9 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         if listen_host != LOCAL_PROXY_LISTEN_HOST
         else is_port_free(preferred_port)
     )
-    if not port_free and not plan.get("require_exact_port"):
+    if port_free and windows_port_may_be_shadowed(preferred_port, listen_host):
+        port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
+    elif not port_free and not plan.get("require_exact_port"):
         # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
         port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
     if port_free:

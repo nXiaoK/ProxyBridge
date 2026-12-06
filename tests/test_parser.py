@@ -1434,10 +1434,22 @@ class ParserTests(unittest.TestCase):
             mock.patch.object(app.socket, "SO_EXCLUSIVEADDRUSE", 0xFFFFFFFB, create=True),
             mock.patch.object(app.socket, "socket", return_value=context_socket),
         ):
-            # Windows 上用独占绑定探测，才能发现监听在 0.0.0.0 上的其他程序。
-            self.assertTrue(app.is_port_free(21500))
+            # Windows 上对 0.0.0.0 做独占绑定，才能发现监听在 0.0.0.0 上的其他程序。
+            self.assertFalse(app.windows_port_may_be_shadowed(21500))
             bound_socket.setsockopt.assert_called_once_with(app.socket.SOL_SOCKET, 0xFFFFFFFB, 1)
-            # 探测失败时查监听表：有程序在监听（含本程序的其他节点）就是占用，没有监听者才不算。
+            bound_socket.bind.assert_called_once_with(("0.0.0.0", 21500))
+            bound_socket.bind.side_effect = OSError("in use")
+            self.assertTrue(app.windows_port_may_be_shadowed(21500))
+            self.assertFalse(app.windows_port_may_be_shadowed(21500, "0.0.0.0"))
+            # 连续两个端口被 0.0.0.0 上的程序占用：临时端口要跳过它们。
+            with (
+                mock.patch.object(app, "is_port_free", return_value=True),
+                mock.patch.object(app, "windows_port_may_be_shadowed", side_effect=[True, True, False]),
+                mock.patch.object(app, "_listening_process", return_value=(4321, "x.exe")),
+            ):
+                self.assertEqual(app.next_free_port(21500), 21502)
+            bound_socket.bind.side_effect = None
+            # 查监听表：有程序在监听（含本程序的其他节点）就是占用，没有监听者才不算。
             for holder, expected in ((4321, False), (os.getpid(), False), (0, True)):
                 with mock.patch.object(app, "_listening_process", return_value=(holder, "x.exe")) as lookup:
                     self.assertEqual(app.port_only_held_by_closed_connections(21500, "127.0.0.1"), expected)
