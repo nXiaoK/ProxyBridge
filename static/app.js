@@ -5318,9 +5318,32 @@ async function handleAction(event) {
     } else if (action === "start-last") {
       // 带 data-node 时只开启列表里的这一个节点，否则开启整组。
       const result = await api("/api/bridges/start-last", button.dataset.node ? { node_ids: [button.dataset.node] } : {});
+      let started = (result.started || []).length;
+      let failed = result.failed || [];
+      // 固定端口被占用的节点：和普通启动一样，问一次是否这一次改用临时端口。
+      const conflicts = failed.filter((item) => item.code === "port_conflict");
+      if (conflicts.length) {
+        await loadStatus({ forceFresh: true });
+        const confirmed = await confirmAction(
+          conflicts.length === 1
+            ? `「${conflicts[0].node_name || "该节点"}」的固定端口 ${conflicts[0].port} 已被占用。`
+            : `${conflicts.length} 个节点的固定端口已被占用。`,
+          {
+            title: "端口被占用",
+            confirmLabel: "这次改用临时端口",
+            details: `${conflicts.map((item) => `${item.node_name || "节点"}：${item.error}`).join("\n")}\n可以只在这一次改用空闲端口启动；下次启动仍会优先使用固定端口。`,
+          }
+        );
+        if (confirmed) {
+          const retry = await api("/api/bridges/start-last", {
+            node_ids: conflicts.map((item) => item.node_id),
+            allow_port_fallback: true,
+          });
+          started += (retry.started || []).length;
+          failed = failed.filter((item) => item.code !== "port_conflict").concat(retry.failed || []);
+        }
+      }
       await loadStatus({ forceFresh: true });
-      const started = (result.started || []).length;
-      const failed = result.failed || [];
       if (failed.length) {
         showToast(`已开启 ${started} 个节点，${failed.length} 个失败：${failed.map((item) => `${item.node_name || "节点"}（${item.error}）`).join("；")}`, "error");
       } else {

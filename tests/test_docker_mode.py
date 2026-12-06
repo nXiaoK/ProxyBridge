@@ -91,6 +91,40 @@ class DockerModeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "端口范围无效"):
                 app.docker_proxy_port_range()
 
+    def test_invalid_proxy_port_range_stops_startup_with_explanation(self) -> None:
+        for start, end in (("30000", "20000"), ("0", "21179"), ("21080", "70000"), ("abc", "xyz")):
+            with self.subTest(start=start, end=end), self.docker_env(
+                PROXY_BRIDGE_PROXY_PORT_START=start,
+                PROXY_BRIDGE_PROXY_PORT_END=end,
+            ):
+                with self.assertRaisesRegex(RuntimeError, f"PROXY_BRIDGE_PROXY_PORT_START={start}"):
+                    app.docker_proxy_port_range()
+                # 启动时直接退出，而不是带着无效配置提供一个只会返回 500 的控制台。
+                with mock.patch.object(app, "ensure_dirs") as ensure_dirs:
+                    with self.assertRaisesRegex(SystemExit, "重新创建容器"):
+                        app.main(["--workdir", str(Path(self.temp.name) / "work")])
+                ensure_dirs.assert_not_called()
+        with self.docker_env(PROXY_BRIDGE_PROXY_PORT_START="", PROXY_BRIDGE_PROXY_PORT_END=""):
+            self.assertEqual(app.docker_proxy_port_range(), (21080, 21179))
+
+    def test_restore_uses_fixed_port_when_saved_port_left_published_range(self) -> None:
+        state = app.empty_state()
+        state["bridges"] = [
+            {"id": "a", "node_id": "node-a", "port": 21080, "enabled": True, "status": "running"},
+            {"id": "b", "node_id": "node-b", "port": 21205, "enabled": True, "status": "running"},
+        ]
+        app.save_state(state)
+        calls: list[dict] = []
+
+        def fake_start(request: dict) -> dict:
+            calls.append(request)
+            return {"id": request["node_id"]}
+
+        with self.docker_env(PROXY_BRIDGE_PROXY_PORT_START="21200", PROXY_BRIDGE_PROXY_PORT_END="21299"):
+            with mock.patch.object(app, "start_bridge", side_effect=fake_start):
+                app.restore_enabled_bridges()
+        self.assertEqual({call["node_id"]: call["port"] for call in calls}, {"node-a": None, "node-b": 21205})
+
     def test_docker_network_is_runtime_managed(self) -> None:
         with self.docker_env():
             state = app.empty_state()
