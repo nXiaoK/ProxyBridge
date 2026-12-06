@@ -495,11 +495,11 @@ async function api(path, body = null, { signal } = {}) {
   return payload;
 }
 
-// 启动节点的本地代理。每个节点使用按节点信息算出的固定端口；端口被占用时说明占用方，
-// 由用户决定是否只在这一次改用临时端口。
-async function startBridge(payload) {
+// 会启动节点本地代理的请求（启动节点、启动浏览器）。每个节点使用按节点信息算出的固定端口；
+// 端口被占用时说明占用方，由用户决定是否只在这一次改用临时端口。
+async function apiWithPortFallback(path, payload) {
   try {
-    return await api("/api/bridges/start", payload);
+    return await api(path, payload);
   } catch (error) {
     const conflict = error.payload?.code === "port_conflict" ? error.payload : null;
     if (!conflict) throw error;
@@ -519,8 +519,12 @@ async function startBridge(payload) {
       }
     );
     if (!confirmed) throw error;
-    return api("/api/bridges/start", { ...payload, allow_port_fallback: true });
+    return api(path, { ...payload, allow_port_fallback: true });
   }
+}
+
+function startBridge(payload) {
+  return apiWithPortFallback("/api/bridges/start", payload);
 }
 
 function logQueryParams(kind, { includePage = true, format = "" } = {}) {
@@ -4763,7 +4767,7 @@ async function requestBrowserLaunch(nodeId, instanceId = "", credentials = null)
     payload.username = credentials.username;
     payload.password = credentials.password;
   }
-  return api("/api/browser/launch", payload);
+  return apiWithPortFallback("/api/browser/launch", payload);
 }
 
 async function launchBrowser(nodeId, instanceId = "", trigger = null) {

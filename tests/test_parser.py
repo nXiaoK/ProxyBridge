@@ -1391,7 +1391,30 @@ class ParserTests(unittest.TestCase):
             app.LOG_PROXY_TABLE.clear()
             app.LOG_PROXY_TABLE.update(old_log_proxy_table)
 
-    def test_start_bridge_uses_fixed_node_port_and_reports_conflicts(self):
+    def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
+        if os.name == "nt":
+            self.assertFalse(app.port_only_held_by_closed_connections(21080))
+            return
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", port))
+        accepted, _ = server.accept()
+        try:
+            # 有程序在监听：是真实占用。
+            self.assertFalse(app.port_only_held_by_closed_connections(port))
+            accepted.close()
+            server.close()
+            # 监听已关闭，只剩旧连接残留：代理监听器可以立即复用。
+            self.assertTrue(app.port_only_held_by_closed_connections(port))
+        finally:
+            client.close()
+            server.close()
+
+    @mock.patch.object(app, "port_only_held_by_closed_connections", return_value=False)
+    def test_start_bridge_uses_fixed_node_port_and_reports_conflicts(self, residue_check):
         old_work_root = app.WORK_ROOT
         old_runtime_root = app.RUNTIME_ROOT
         old_state_path = app.STATE_PATH
@@ -1509,6 +1532,14 @@ class ParserTests(unittest.TestCase):
                 self.assertEqual(bridge["port"], fixed_port + 1)
                 with mock.patch.object(app, "terminate_process"):
                     app.stop_bridge(bridge["id"])
+
+                # 只是刚关闭的连接残留（没有程序在监听）：不算冲突，仍用固定端口。
+                residue_check.return_value = True
+                bridge = app.start_bridge({"node_id": node_id, "core": "auto"})
+                self.assertEqual(bridge["port"], fixed_port)
+                with mock.patch.object(app, "terminate_process"):
+                    app.stop_bridge(bridge["id"])
+                residue_check.return_value = False
 
                 # 端口空闲时使用固定端口。
                 app.is_port_free = lambda port: True

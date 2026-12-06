@@ -7536,6 +7536,33 @@ def is_port_free(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
     return True
 
 
+def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
+    """is_port_free 报告占用时，判断是否只是刚关闭的连接残留（没有任何程序在监听）。
+
+    POSIX 上代理停止后，旧连接的残留会让不带 SO_REUSEADDR 的绑定失败一段时间，
+    而代理监听器（Socks5LogProxy.start）带 SO_REUSEADDR，仍能立即绑定。
+    只有“本机没有程序在监听该端口”且“按监听器的方式能绑定”同时成立才返回 True。
+    Windows 上 SO_REUSEADDR 允许绑定正在被监听的端口，且没有这种残留问题，所以直接返回 False。
+    """
+    if os.name == "nt":
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        try:
+            # 0 表示连接成功，即确实有程序在监听；超时等不确定的结果也按占用处理。
+            if probe.connect_ex(("127.0.0.1", port)) != errno.ECONNREFUSED:
+                return False
+        except OSError:
+            return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((listen_host, port))
+        except OSError:
+            return False
+    return True
+
+
 def next_free_port(
     preferred: int | None = None,
     listen_host: str = LOCAL_PROXY_LISTEN_HOST,
@@ -8092,6 +8119,9 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         if listen_host != LOCAL_PROXY_LISTEN_HOST
         else is_port_free(preferred_port)
     )
+    if not port_free and not plan.get("require_exact_port"):
+        # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
+        port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
     if port_free:
         local_port = preferred_port
     elif plan.get("require_exact_port"):
@@ -8477,7 +8507,9 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
     operation_registered = False
     try:
         if not bridge:
-            bridge = start_bridge({"node_id": node_id, "core": "auto"})
+            bridge = start_bridge(
+                {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+            )
         local_port = safe_int(bridge.get("port"), 0)
         if local_port <= 0:
             raise RuntimeError("当前节点没有可用的本地代理端口")
@@ -8729,7 +8761,10 @@ def _launch_browser(payload: dict[str, Any]) -> dict[str, Any]:
         mark_sync_local_change()
 
     if not bridge:
-        bridge = start_bridge({"node_id": node_id, "core": "auto"})
+        # 启动浏览器时顺带启动节点：固定端口被占用同样报冲突，界面确认后带 allow_port_fallback 重试。
+        bridge = start_bridge(
+            {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+        )
 
     # 出口查询是网络请求，必须在关机屏障之外完成；失败时回退到节点地区表。
     exit_locale = browser_launch_exit_locale(
