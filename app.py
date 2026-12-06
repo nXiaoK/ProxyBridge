@@ -585,6 +585,8 @@ class PortConflictError(RuntimeError):
         self.port = port
         self.holder = holder
         self.fixed = fixed
+        # 启动浏览器时触发的冲突会填入已创建的浏览器记录 ID。
+        self.instance_id = ""
         label = "固定端口" if fixed else "端口"
         super().__init__(f"{label} {port} 已被{holder.get('description') or '其他程序'}占用")
 
@@ -7536,6 +7538,63 @@ def is_port_free(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
     return True
 
 
+def windows_port_may_be_shadowed(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
+    """Windows 上判断是否可能有别的程序在其他地址（尤其 0.0.0.0）上占着同一端口。
+
+    Windows 允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，is_port_free 发现不了。
+    这里对 0.0.0.0 做一次独占绑定：只要该端口在任何地址上被占用就会失败。
+    结果偏保守（只监听在其他网卡地址上的程序也会触发），需要准确结论时再查监听表。
+    """
+    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    if os.name != "nt" or exclusive is None:
+        return False
+    # listen_host 为 0.0.0.0 时同样要查：普通的通配绑定在别的程序只占着某个网卡地址时也会成功。
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return True
+    return False
+
+
+def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
+    """is_port_free 报告占用时，判断是否只是刚关闭的连接残留（没有任何程序在监听）。
+
+    POSIX 上代理停止后，旧连接的残留会让不带 SO_REUSEADDR 的绑定失败一段时间，
+    而代理监听器（Socks5LogProxy.start）带 SO_REUSEADDR，仍能立即绑定。
+    只有“本机没有程序在监听该端口”且“按监听器的方式能绑定”同时成立才返回 True。
+    Windows 上（包括 windows_port_may_be_shadowed 报告可能被占用时）改查系统监听表：
+    没有任何程序（包括本程序的其他节点）在与 listen_host 重叠的地址上监听该端口，
+    并且普通绑定能成功（排除系统保留端口），才不算占用。
+    """
+    if os.name == "nt":
+        holder_pid, _holder_name = _listening_process(port, listen_host)
+        if holder_pid != 0:
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((listen_host, port))
+            except OSError:
+                return False
+        return True
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        try:
+            # 0 表示连接成功，即确实有程序在监听；超时等不确定的结果也按占用处理。
+            if probe.connect_ex(("127.0.0.1", port)) != errno.ECONNREFUSED:
+                return False
+        except OSError:
+            return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((listen_host, port))
+        except OSError:
+            return False
+    return True
+
+
 def next_free_port(
     preferred: int | None = None,
     listen_host: str = LOCAL_PROXY_LISTEN_HOST,
@@ -7547,6 +7606,8 @@ def next_free_port(
             if listen_host == LOCAL_PROXY_LISTEN_HOST
             else is_port_free(port, listen_host)
         )
+        if free and windows_port_may_be_shadowed(port, listen_host):
+            free = port_only_held_by_closed_connections(port, listen_host)
         if free:
             return port
     raise RuntimeError("没有可用的本地端口")
@@ -7574,30 +7635,74 @@ def fixed_port_for_node(node_id: str) -> int:
     return start + int.from_bytes(digest[:8], "big") % (end - start + 1)
 
 
-def _listening_process(port: int) -> tuple[int, str]:
+def _parse_windows_listener(
+    netstat_output: str, port: int, tasklist: Any, listen_host: str = ""
+) -> tuple[int, str]:
+    """从 netstat -ano 的输出里找出监听 port 的进程；tasklist(pid) 返回该进程的 CSV 行。
+
+    listen_host 非空时只算与该地址重叠的监听（同一地址，或任一方是 0.0.0.0）；
+    只监听在其他网卡地址上的程序不妨碍在 listen_host 上监听。
+    """
+    pid = 0
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        # 监听行形如 "TCP 0.0.0.0:21080 0.0.0.0:0 LISTENING 1234"。状态一列随系统语言翻译，
+        # 所以按“对端端口为 0”识别监听行，不匹配 LISTENING 这个词。
+        if (
+            len(parts) >= 4
+            and parts[0].upper() == "TCP"
+            and parts[1].rsplit(":", 1)[-1] == str(port)
+            and parts[2].rsplit(":", 1)[-1] == "0"
+            and (
+                not listen_host
+                or listen_host == "0.0.0.0"
+                or parts[1].rsplit(":", 1)[0] in ("0.0.0.0", listen_host)
+            )
+        ):
+            pid = safe_int(parts[-1], 0)
+            if pid > 0:
+                break
+    if pid <= 0:
+        return 0, ""
+    name = ""
+    try:
+        # 进程名可能含逗号或空格，按 CSV 规则解析而不是直接按逗号切分。
+        row = next(csv.reader((tasklist(pid) or "").strip().splitlines()), [])
+    except csv.Error:
+        row = []
+    # 没有匹配进程时 tasklist 输出一行提示文字，不是进程名。
+    if len(row) >= 2 and safe_int(row[1], 0) == pid:
+        name = row[0].strip()
+    return pid, name
+
+
+def _listening_process(port: int, listen_host: str = "") -> tuple[int, str]:
     """查出监听该 TCP 端口的进程 (pid, 进程名)；查不到返回 (0, "")。只用系统自带命令，失败不抛错。"""
 
     def run(command: list[str]) -> str:
         try:
             completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=3, check=False, **_popen_kwargs()
+                command,
+                capture_output=True,
+                text=True,
+                # Windows 命令行工具按 OEM 代码页输出；解码失败的字符替换掉，不让进程名查询报错。
+                encoding="oem" if os.name == "nt" else None,
+                errors="replace",
+                timeout=3,
+                check=False,
+                **_popen_kwargs(),
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, LookupError, subprocess.SubprocessError):
             return ""
         return completed.stdout or ""
 
     if os.name == "nt":
-        pid = 0
-        for line in run(["netstat", "-ano", "-p", "TCP"]).splitlines():
-            parts = line.split()
-            if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port):
-                pid = safe_int(parts[4], 0)
-                break
-        if pid <= 0:
-            return 0, ""
-        row = run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]).strip().splitlines()
-        name = row[0].split(",")[0].strip('"') if row and row[0].startswith('"') else ""
-        return pid, name
+        return _parse_windows_listener(
+            run(["netstat", "-ano", "-p", "TCP"]),
+            port,
+            lambda pid: run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]),
+            listen_host,
+        )
     pid, name = 0, ""
     for line in run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"]).splitlines():
         if line.startswith("p") and not pid:
@@ -8092,6 +8197,11 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         if listen_host != LOCAL_PROXY_LISTEN_HOST
         else is_port_free(preferred_port)
     )
+    if port_free and windows_port_may_be_shadowed(preferred_port, listen_host):
+        port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
+    elif not port_free and not plan.get("require_exact_port"):
+        # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
+        port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
     if port_free:
         local_port = preferred_port
     elif plan.get("require_exact_port"):
@@ -8477,7 +8587,14 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
     operation_registered = False
     try:
         if not bridge:
-            bridge = start_bridge({"node_id": node_id, "core": "auto"})
+            try:
+                bridge = start_bridge(
+                    {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+                )
+            except PortConflictError as exc:
+                # 记录此时已创建；带回记录 ID，界面确认改用临时端口后重试同一条记录，不再新建。
+                exc.instance_id = instance_id
+                raise
         local_port = safe_int(bridge.get("port"), 0)
         if local_port <= 0:
             raise RuntimeError("当前节点没有可用的本地代理端口")
@@ -8729,7 +8846,15 @@ def _launch_browser(payload: dict[str, Any]) -> dict[str, Any]:
         mark_sync_local_change()
 
     if not bridge:
-        bridge = start_bridge({"node_id": node_id, "core": "auto"})
+        # 启动浏览器时顺带启动节点：固定端口被占用同样报冲突，界面确认后带 allow_port_fallback 重试。
+        try:
+            bridge = start_bridge(
+                {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+            )
+        except PortConflictError as exc:
+            # 记录此时已创建；带回记录 ID，界面确认改用临时端口后重试同一条记录，不再新建。
+            exc.instance_id = str(instance["id"])
+            raise
 
     # 出口查询是网络请求，必须在关机屏障之外完成；失败时回退到节点地区表。
     exit_locale = browser_launch_exit_locale(
@@ -13899,11 +14024,10 @@ def error_response(handler: BaseHTTPRequestHandler, exc: Exception, status: int 
     log_event(f"{handler.command} {safe_path} 失败:{safe_message}", level="error", category="接口")
     if isinstance(exc, PortConflictError):
         # 端口冲突带上结构化信息，界面据此说明占用方并询问是否改用临时端口。
-        json_response(
-            handler,
-            {"error": safe_message, "code": "port_conflict", "port": exc.port, "fixed": exc.fixed, "holder": exc.holder},
-            409,
-        )
+        conflict = {"error": safe_message, "code": "port_conflict", "port": exc.port, "fixed": exc.fixed, "holder": exc.holder}
+        if exc.instance_id:
+            conflict["instance_id"] = exc.instance_id
+        json_response(handler, conflict, 409)
         return
     json_response(handler, {"error": safe_message}, status)
 
