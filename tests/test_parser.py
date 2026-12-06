@@ -1419,6 +1419,36 @@ class ParserTests(unittest.TestCase):
         # 进程已退出：只有 PID，没有名称。
         self.assertEqual(app._parse_windows_listener(netstat, 21339, rows.get), (7, ""))
         self.assertEqual(app._parse_windows_listener(netstat, 21340, rows.get), (0, ""))
+        # 只监听在其他网卡地址上的程序不妨碍回环地址；0.0.0.0 与任何地址都重叠。
+        lan = "  TCP    192.168.1.5:21341      0.0.0.0:0              LISTENING       8332\n"
+        self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get, "127.0.0.1"), (0, ""))
+        self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get, "0.0.0.0")[0], 8332)
+        self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
+        self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
+
+    def test_windows_wildcard_listener_conflict_falls_back_to_next_port(self):
+        plan = {"node_id": "n1", "preferred_port": 21500, "core": "sing-box", "node": {}, "allow_port_fallback": True}
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def record(start, *_args):
+            seen.append(start)
+            raise Stop
+
+        # Windows 上绑定探测发现不了 0.0.0.0 的占用：改用临时端口时不能再选回被占用的端口。
+        with (
+            mock.patch.object(app.os, "name", "nt"),
+            mock.patch.object(app, "is_port_free", return_value=True),
+            mock.patch.object(app, "_listening_process", return_value=(4321, "other.exe")),
+            mock.patch.object(app, "next_free_port", side_effect=record),
+        ):
+            with self.assertRaises(Stop):
+                app._complete_bridge_plan(plan, [])
+            self.assertEqual(seen, [21501])
+            with self.assertRaises(app.PortConflictError):
+                app._complete_bridge_plan({**plan, "allow_port_fallback": False}, [])
 
     def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
         if os.name == "nt":

@@ -7603,8 +7603,14 @@ def fixed_port_for_node(node_id: str) -> int:
     return start + int.from_bytes(digest[:8], "big") % (end - start + 1)
 
 
-def _parse_windows_listener(netstat_output: str, port: int, tasklist: Any) -> tuple[int, str]:
-    """从 netstat -ano 的输出里找出监听 port 的进程；tasklist(pid) 返回该进程的 CSV 行。"""
+def _parse_windows_listener(
+    netstat_output: str, port: int, tasklist: Any, listen_host: str = ""
+) -> tuple[int, str]:
+    """从 netstat -ano 的输出里找出监听 port 的进程；tasklist(pid) 返回该进程的 CSV 行。
+
+    listen_host 非空时只算与该地址重叠的监听（同一地址，或任一方是 0.0.0.0）；
+    只监听在其他网卡地址上的程序不妨碍在 listen_host 上监听。
+    """
     pid = 0
     for line in netstat_output.splitlines():
         parts = line.split()
@@ -7615,6 +7621,11 @@ def _parse_windows_listener(netstat_output: str, port: int, tasklist: Any) -> tu
             and parts[0].upper() == "TCP"
             and parts[1].rsplit(":", 1)[-1] == str(port)
             and parts[2].rsplit(":", 1)[-1] == "0"
+            and (
+                not listen_host
+                or listen_host == "0.0.0.0"
+                or parts[1].rsplit(":", 1)[0] in ("0.0.0.0", listen_host)
+            )
         ):
             pid = safe_int(parts[-1], 0)
             if pid > 0:
@@ -7633,7 +7644,7 @@ def _parse_windows_listener(netstat_output: str, port: int, tasklist: Any) -> tu
     return pid, name
 
 
-def _listening_process(port: int) -> tuple[int, str]:
+def _listening_process(port: int, listen_host: str = "") -> tuple[int, str]:
     """查出监听该 TCP 端口的进程 (pid, 进程名)；查不到返回 (0, "")。只用系统自带命令，失败不抛错。"""
 
     def run(command: list[str]) -> str:
@@ -7658,6 +7669,7 @@ def _listening_process(port: int) -> tuple[int, str]:
             run(["netstat", "-ano", "-p", "TCP"]),
             port,
             lambda pid: run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]),
+            listen_host,
         )
     pid, name = 0, ""
     for line in run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"]).splitlines():
@@ -8153,11 +8165,14 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         if listen_host != LOCAL_PROXY_LISTEN_HOST
         else is_port_free(preferred_port)
     )
+    fallback_start = preferred_port
     if port_free and os.name == "nt":
         # Windows 允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，绑定探测发现不了，
         # 所以再查一次监听表，避免两个程序同时监听同一端口。
-        holder_pid, _holder_name = _listening_process(preferred_port)
+        holder_pid, _holder_name = _listening_process(preferred_port, listen_host)
         port_free = holder_pid in (0, os.getpid())
+        # 这种占用绑定探测发现不了，改用临时端口时必须从下一个端口找起。
+        fallback_start = preferred_port if port_free else preferred_port + 1
     if not port_free and not plan.get("require_exact_port"):
         # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
         port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
@@ -8176,9 +8191,9 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         local_port = next_free_public_proxy_port(preferred_port, listen_host)
     else:
         local_port = (
-            next_free_port(preferred_port, listen_host)
+            next_free_port(fallback_start, listen_host)
             if listen_host != LOCAL_PROXY_LISTEN_HOST
-            else next_free_port(preferred_port)
+            else next_free_port(fallback_start)
         )
     core_port = next_free_port(max(local_port + 1000, 23080))
     bridge_id = stable_id(str(plan["node_id"]), str(local_port), str(plan["core"]))
