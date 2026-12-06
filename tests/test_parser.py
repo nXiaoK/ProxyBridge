@@ -1426,6 +1426,20 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
         self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
 
+    def test_concurrent_node_tests_get_distinct_local_ports(self):
+        # 端口探测不占位：核心开始监听之前，并发的测速不能拿到同一个端口。
+        with mock.patch.object(app, "next_free_port", side_effect=lambda start: start):
+            first = app.reserve_test_port()
+            second = app.reserve_test_port()
+            try:
+                self.assertEqual((first, second), (22080, 22081))
+                app.release_test_port(first)
+                self.assertEqual(app.reserve_test_port(), 22080)
+            finally:
+                app.release_test_port(first)
+                app.release_test_port(second)
+        self.assertEqual(app.TEST_PORT_RESERVATIONS, set())
+
     def test_core_children_are_bound_to_backend_lifetime_on_windows_only(self):
         process = mock.Mock(_handle=1234)
         kernel32 = mock.Mock()

@@ -267,6 +267,9 @@ TRAFFIC_TABLE: dict[str, dict[str, int]] = {}
 REQUEST_LOG_PENDING_UPDATES: dict[str, dict[str, Any]] = {}
 REQUEST_LOG_TERMINAL_STATUSES = frozenset({"closed", "failed"})
 TEST_PROCESS_TABLE: dict[str, subprocess.Popen] = {}
+# 并发测速时已分配、但测速核心可能还没开始监听的本地端口；测速结束后释放。
+TEST_PORT_RESERVATIONS: set[int] = set()
+TEST_PORT_LOCK = threading.Lock()
 SPEED_TEST_TASKS: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
 SPEED_TEST_CANCEL_EVENTS: dict[str, threading.Event] = {}
 SUBSCRIPTION_REFRESH_TASKS: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
@@ -7529,6 +7532,27 @@ def remembered_port_for_node(state: dict[str, Any], node_id: str) -> int | None:
     return safe_int(bridges[0].get("port"), 0) or None
 
 
+def reserve_test_port(start: int = 22080) -> int:
+    """给一次节点测速分配独占的本地端口。
+
+    next_free_port 只探测、不占位：并发测速会在核心开始监听前选到同一个端口，
+    后启动的核心绑定失败退出，探测到的却是另一个节点的监听，结果就张冠李戴。
+    """
+    with TEST_PORT_LOCK:
+        port = start
+        while True:
+            port = next_free_port(port)
+            if port not in TEST_PORT_RESERVATIONS:
+                TEST_PORT_RESERVATIONS.add(port)
+                return port
+            port += 1
+
+
+def release_test_port(port: int | None) -> None:
+    with TEST_PORT_LOCK:
+        TEST_PORT_RESERVATIONS.discard(port)
+
+
 def is_port_free(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
@@ -13177,40 +13201,44 @@ def test_node(
                 desired_core = node.get("preferred_core") if requested_core == "auto" else requested_core
             if desired_core != core:
                 continue
-            local_port = next_free_port(22080)
-            test_id = stable_id("test", node_id, str(time.time_ns()), str(local_port))
-            config = generate_config(core, node, local_port)
-            config_path = RUNTIME_ROOT / f"{test_id}.json"
-            log_path = RUNTIME_ROOT / f"{test_id}.log"
-            _write_private_atomic(
-                config_path,
-                json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"),
-                temp_path=config_path.with_suffix(config_path.suffix + ".tmp"),
-            )
-            command = _retarget_core_command(prepared_command, core, config_path)
-            rotate_runtime_log(log_path)
-            log_file = log_path.open("ab")
+            local_port = reserve_test_port()
             try:
-                if hasattr(os, "fchmod"):
-                    try:
-                        os.fchmod(log_file.fileno(), 0o600)
-                    except OSError:
-                        pass
-                # 与本地核心上传共用安装锁：上传事务完成前不启动测速进程；一旦
-                # 进程登记完成，上传侧会检测 TEST_PROCESS_TABLE 并要求等待测速结束。
-                with CORE_INSTALL_LOCK:
-                    process = subprocess.Popen(
-                        command,
-                        cwd=str(APP_ROOT),
-                        stdout=log_file,
-                        stderr=subprocess.STDOUT,
-                        **_popen_kwargs(),
-                    )
-                    bind_child_to_backend_lifetime(process)
-                    with PROCESS_LOCK:
-                        TEST_PROCESS_TABLE[test_id] = process
-            finally:
-                log_file.close()
+                test_id = stable_id("test", node_id, str(time.time_ns()), str(local_port))
+                config = generate_config(core, node, local_port)
+                config_path = RUNTIME_ROOT / f"{test_id}.json"
+                log_path = RUNTIME_ROOT / f"{test_id}.log"
+                _write_private_atomic(
+                    config_path,
+                    json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"),
+                    temp_path=config_path.with_suffix(config_path.suffix + ".tmp"),
+                )
+                command = _retarget_core_command(prepared_command, core, config_path)
+                rotate_runtime_log(log_path)
+                log_file = log_path.open("ab")
+                try:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            os.fchmod(log_file.fileno(), 0o600)
+                        except OSError:
+                            pass
+                    # 与本地核心上传共用安装锁：上传事务完成前不启动测速进程；一旦
+                    # 进程登记完成，上传侧会检测 TEST_PROCESS_TABLE 并要求等待测速结束。
+                    with CORE_INSTALL_LOCK:
+                        process = subprocess.Popen(
+                            command,
+                            cwd=str(APP_ROOT),
+                            stdout=log_file,
+                            stderr=subprocess.STDOUT,
+                            **_popen_kwargs(),
+                        )
+                        bind_child_to_backend_lifetime(process)
+                        with PROCESS_LOCK:
+                            TEST_PROCESS_TABLE[test_id] = process
+                finally:
+                    log_file.close()
+            except BaseException:
+                release_test_port(local_port)
+                raise
             break
 
     try:
@@ -13226,6 +13254,9 @@ def test_node(
             if process.poll() is not None:
                 raise RuntimeError(read_tail(log_path) or f"{core} 启动失败")
             raise RuntimeError("本地 SOCKS5 测试端口启动超时")
+        if process.poll() is not None:
+            # 端口有响应但本次的核心已退出：响应来自别的程序，不能当作本节点的结果。
+            raise RuntimeError(read_tail(log_path) or f"{core} 启动失败")
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("测速已取消")
         target_url = str(payload.get("target_url") or "").strip()
@@ -13263,16 +13294,19 @@ def test_node(
             "tested_at": now_ts(),
         }
     finally:
-        if process is not None:
-            with SHUTDOWN_LOCK:
-                if not SHUTTING_DOWN.is_set():
-                    with PROCESS_LOCK:
-                        owned = TEST_PROCESS_TABLE.get(test_id) is process
-                    if owned:
-                        terminate_process(process)
+        try:
+            if process is not None:
+                with SHUTDOWN_LOCK:
+                    if not SHUTTING_DOWN.is_set():
                         with PROCESS_LOCK:
-                            if TEST_PROCESS_TABLE.get(test_id) is process:
-                                TEST_PROCESS_TABLE.pop(test_id, None)
+                            owned = TEST_PROCESS_TABLE.get(test_id) is process
+                        if owned:
+                            terminate_process(process)
+                            with PROCESS_LOCK:
+                                if TEST_PROCESS_TABLE.get(test_id) is process:
+                                    TEST_PROCESS_TABLE.pop(test_id, None)
+        finally:
+            release_test_port(local_port)
 
     with SHUTDOWN_LOCK:
         if SHUTTING_DOWN.is_set():
