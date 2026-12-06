@@ -8492,6 +8492,11 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             bridge["protocol"] = current_node.get("protocol")
             bridge["region"] = current_node.get("region")
             state["bridges"] = [b for b in state["bridges"] if b.get("id") != bridge_id]
+            for other in state["bridges"]:
+                # 同一节点恢复失败后留下的旧记录仍标着「需要恢复」；节点已在别的端口启动，
+                # 旧记录不能再参与恢复，否则用户停掉新代理后，重启程序又会把它开起来。
+                if other.get("node_id") == node_id and other.get("status") not in ACTIVE_BRIDGE_STATUSES:
+                    other["enabled"] = False
             state["bridges"].append(bridge)
             save_state(state)
         return bridge
