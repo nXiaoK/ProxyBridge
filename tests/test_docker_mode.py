@@ -123,7 +123,8 @@ class DockerModeTests(unittest.TestCase):
         with self.docker_env(PROXY_BRIDGE_PROXY_PORT_START="21200", PROXY_BRIDGE_PROXY_PORT_END="21299"):
             with mock.patch.object(app, "start_bridge", side_effect=fake_start):
                 app.restore_enabled_bridges()
-        self.assertEqual({call["node_id"]: call["port"] for call in calls}, {"node-a": None, "node-b": 21205})
+        # 原端口仍有效的先恢复，改用固定端口的排在后面，不会抢走别人的原端口。
+        self.assertEqual([(call["node_id"], call["port"]) for call in calls], [("node-b", 21205), ("node-a", None)])
 
     def test_docker_network_is_runtime_managed(self) -> None:
         with self.docker_env():

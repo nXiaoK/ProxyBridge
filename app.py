@@ -11394,17 +11394,21 @@ def restore_enabled_bridges() -> None:
         if candidates:
             save_state(state)
 
+    published_range = docker_proxy_port_range() if docker_mode() else None
+
+    def saved_port_usable(bridge: dict[str, Any]) -> bool:
+        port = safe_int(bridge.get("port"), 0)
+        return published_range is None or published_range[0] <= port <= published_range[1]
+
+    # 发布的端口范围改过后，旧端口可能已不在范围内：这些代理改用新范围里的固定端口，而不是恢复失败。
+    # 它们排在最后恢复，避免抢走其他代理仍然有效的原端口（否则客户端连原端口会到错的节点）。
+    candidates.sort(key=lambda bridge: not saved_port_usable(bridge))
     for previous in candidates:
         node_id = str(previous.get("node_id") or "")
         if not node_id:
             continue
         previous_id = str(previous.get("id") or "")
-        requested_port = safe_int(previous.get("port"), 0) or None
-        if docker_mode() and requested_port is not None:
-            # 发布的端口范围改过后，旧端口可能已不在范围内：改用新范围里的固定端口，而不是恢复失败。
-            range_start, range_end = docker_proxy_port_range()
-            if not range_start <= requested_port <= range_end:
-                requested_port = None
+        requested_port = (safe_int(previous.get("port"), 0) or None) if saved_port_usable(previous) else None
         requested_core = str(previous.get("core") or "auto")
         try:
             restored = start_bridge(
