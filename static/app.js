@@ -1109,6 +1109,7 @@ function updateStatusSummary(update) {
       : "";
     if (update.mode === "payload") return { pill: "有新版本", tone: "is-ok", text: `${failure}可直接更新到 v${latest}，只替换后端与界面文件，约需数秒并会重启后端。` };
     if (update.mode === "shell") return { pill: "有新版本", tone: "is-ok", text: `${failure}v${latest} 包含外壳更新，将下载完整程序并自动重新启动 ProxyBridge。` };
+    if (update.unverified) return { pill: "可能有新版本", tone: "is-idle", text: `最新发布版本是 v${latest}。${update.reason}` };
     return { pill: "有新版本", tone: "is-ok", text: `${failure}发现 v${latest}。${update.reason || "请前往发布页下载"}` };
   }
   const message = update.message ? `${update.message}。` : "";
@@ -1159,7 +1160,8 @@ function noteUpdateStatus(previous, update) {
     updateReloadFromVersion = "";
     showToast(update.error, "error");
   }
-  const latest = update?.available ? update.latest?.version : "";
+  // 无法判断是否更新的情况只在设置页说明，不弹提示打扰。
+  const latest = update?.available && !update.unverified ? update.latest?.version : "";
   if (!latest) return;
   const key = `pb-update-notified-${latest}`;
   try {
@@ -1179,7 +1181,12 @@ async function checkForUpdates() {
   try {
     appState.update = await api("/api/update/check", {});
     renderUpdateSettings();
-    showToast(appState.update.available ? `发现新版本 v${appState.update.latest?.version}` : "当前已是最新版本");
+    const found = appState.update;
+    showToast(!found.available
+      ? "当前已是最新版本"
+      : found.unverified
+        ? `最新发布版本是 v${found.latest?.version}，当前版本没有构建序号，无法判断是否需要更新`
+        : `发现新版本 v${found.latest?.version}`);
   } catch (error) {
     showToast(error.message, "error");
     await loadStatus({ forceFresh: true }).catch(() => {});
@@ -5311,9 +5318,32 @@ async function handleAction(event) {
     } else if (action === "start-last") {
       // 带 data-node 时只开启列表里的这一个节点，否则开启整组。
       const result = await api("/api/bridges/start-last", button.dataset.node ? { node_ids: [button.dataset.node] } : {});
+      let started = (result.started || []).length;
+      let failed = result.failed || [];
+      // 固定端口被占用的节点：和普通启动一样，问一次是否这一次改用临时端口。
+      const conflicts = failed.filter((item) => item.code === "port_conflict");
+      if (conflicts.length) {
+        await loadStatus({ forceFresh: true });
+        const confirmed = await confirmAction(
+          conflicts.length === 1
+            ? `「${conflicts[0].node_name || "该节点"}」的固定端口 ${conflicts[0].port} 已被占用。`
+            : `${conflicts.length} 个节点的固定端口已被占用。`,
+          {
+            title: "端口被占用",
+            confirmLabel: "这次改用临时端口",
+            details: `${conflicts.map((item) => `${item.node_name || "节点"}：${item.error}`).join("\n")}\n可以只在这一次改用空闲端口启动；下次启动仍会优先使用固定端口。`,
+          }
+        );
+        if (confirmed) {
+          const retry = await api("/api/bridges/start-last", {
+            node_ids: conflicts.map((item) => item.node_id),
+            allow_port_fallback: true,
+          });
+          started += (retry.started || []).length;
+          failed = failed.filter((item) => item.code !== "port_conflict").concat(retry.failed || []);
+        }
+      }
       await loadStatus({ forceFresh: true });
-      const started = (result.started || []).length;
-      const failed = result.failed || [];
       if (failed.length) {
         showToast(`已开启 ${started} 个节点，${failed.length} 个失败：${failed.map((item) => `${item.node_name || "节点"}（${item.error}）`).join("；")}`, "error");
       } else {

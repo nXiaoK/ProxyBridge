@@ -104,7 +104,7 @@ class WorkspaceFeatureTests(unittest.TestCase):
         # 只启动已停止且仍存在的节点；不指定端口，由节点的固定端口决定。
         with mock.patch.object(app, "start_bridge", side_effect=fake_start):
             result = app.start_last_session()
-        self.assertEqual(calls, [{"node_id": hk, "core": "auto"}])
+        self.assertEqual(calls, [{"node_id": hk, "core": "auto", "allow_port_fallback": False}])
         self.assertEqual((len(result["started"]), result["skipped"], result["missing"], result["failed"]), (1, 1, 1, []))
 
         # 状态接口带上识别节点所需的信息，端口显示为节点的固定端口。
@@ -121,6 +121,12 @@ class WorkspaceFeatureTests(unittest.TestCase):
             partial = app.start_last_session()
         self.assertEqual([item["node_id"] for item in partial["started"]], [hk])
         self.assertEqual(partial["failed"][0]["error"], "固定端口 21003 已被程序「nginx」（PID 4321）占用")
+        # 冲突带上标记，界面据此询问是否改用临时端口；确认后只重试这些节点并允许换端口。
+        self.assertEqual((partial["failed"][0]["code"], partial["failed"][0]["port"]), ("port_conflict", 21003))
+        calls.clear()
+        with mock.patch.object(app, "start_bridge", side_effect=fake_start):
+            app.start_last_session([ph], allow_port_fallback=True)
+        self.assertEqual(calls, [{"node_id": ph, "core": "auto", "allow_port_fallback": True}])
 
         with mock.patch.object(app, "start_bridge", side_effect=RuntimeError("核心启动失败")):
             failed = app.start_last_session()

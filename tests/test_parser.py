@@ -1426,6 +1426,66 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
         self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
 
+    def test_xray_stream_settings_ignore_vmess_cipher_and_omit_removed_tls_flag(self):
+        vmess = {"protocol": "vmess", "server": "a.example", "security": "auto", "settings": {"security": "auto"}}
+        self.assertEqual(app.xray_stream_settings(vmess)["security"], "none")
+        vmess_tls = {**vmess, "settings": {"security": "auto", "tls": True, "sni": "a.example"}}
+        stream = app.xray_stream_settings(vmess_tls)
+        self.assertEqual(stream["security"], "tls")
+        # 新版 Xray 见到 allowInsecure 字段就拒绝启动：不需要时不写。
+        self.assertNotIn("allowInsecure", stream["tlsSettings"])
+        insecure = {"protocol": "trojan", "server": "a.example", "security": "tls", "settings": {"allow_insecure": True}}
+        self.assertIs(app.xray_stream_settings(insecure)["tlsSettings"]["allowInsecure"], True)
+        self.assertIn("sing-box", app.explain_core_failure('The feature "allowInsecure" has been removed and migrated'))
+        self.assertEqual(app.explain_core_failure("other"), "other")
+
+    def test_core_auto_install_retries_each_core_independently(self):
+        attempts: list[str] = []
+
+        def install(core):
+            attempts.append(core)
+            if core == "sing-box" and attempts.count("sing-box") == 1:
+                raise RuntimeError("HTTP Error 403: rate limit exceeded")
+            return core
+
+        with mock.patch.object(app, "ensure_core_installed", side_effect=install), \
+                mock.patch.object(app.SHUTTING_DOWN, "wait", return_value=False) as wait, \
+                mock.patch.object(app, "log_event") as log_event:
+            app.ensure_proxy_cores_installed()
+        # sing-box 失败不妨碍 xray 安装；之后只重试失败的那个。
+        self.assertEqual(attempts, ["sing-box", "xray", "sing-box"])
+        wait.assert_called_once_with(app.CORE_AUTO_INSTALL_RETRY_DELAYS[0])
+        self.assertIn("稍后重试", log_event.call_args.args[0])
+
+    def test_bridge_waiting_for_restore_is_not_logged_as_unexpected_exit(self):
+        state = app.empty_state()
+        state["bridges"] = [
+            {"id": "pending", "node_id": "a", "node_name": "A", "status": "starting", "pid": None, "enabled": True},
+            {"id": "crashed", "node_id": "b", "node_name": "B", "status": "running", "pid": 123, "enabled": True},
+        ]
+        zero = {"upload_bytes": 0, "download_bytes": 0}
+        with mock.patch.object(app, "load_state", return_value=state), \
+                mock.patch.object(app, "save_state"), \
+                mock.patch.object(app, "live_bridge_traffic_snapshot", return_value=None), \
+                mock.patch.object(app, "log_event") as log_event:
+            app.persist_stopped_bridges({"pending": zero, "crashed": zero}, disable=False)
+        self.assertEqual([call.args[0] for call in log_event.call_args_list], ["运行中代理「B」意外退出"])
+        self.assertNotIn("health", state["bridges"][0])
+
+    def test_concurrent_node_tests_get_distinct_local_ports(self):
+        # 端口探测不占位：核心开始监听之前，并发的测速不能拿到同一个端口。
+        with mock.patch.object(app, "next_free_port", side_effect=lambda start: start):
+            first = app.reserve_test_port()
+            second = app.reserve_test_port()
+            try:
+                self.assertEqual((first, second), (22080, 22081))
+                app.release_test_port(first)
+                self.assertEqual(app.reserve_test_port(), 22080)
+            finally:
+                app.release_test_port(first)
+                app.release_test_port(second)
+        self.assertEqual(app.TEST_PORT_RESERVATIONS, set())
+
     def test_core_children_are_bound_to_backend_lifetime_on_windows_only(self):
         process = mock.Mock(_handle=1234)
         kernel32 = mock.Mock()
