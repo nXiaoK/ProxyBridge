@@ -1439,6 +1439,39 @@ class ParserTests(unittest.TestCase):
         self.assertIn("sing-box", app.explain_core_failure('The feature "allowInsecure" has been removed and migrated'))
         self.assertEqual(app.explain_core_failure("other"), "other")
 
+    def test_core_auto_install_retries_each_core_independently(self):
+        attempts: list[str] = []
+
+        def install(core):
+            attempts.append(core)
+            if core == "sing-box" and attempts.count("sing-box") == 1:
+                raise RuntimeError("HTTP Error 403: rate limit exceeded")
+            return core
+
+        with mock.patch.object(app, "ensure_core_installed", side_effect=install), \
+                mock.patch.object(app.SHUTTING_DOWN, "wait", return_value=False) as wait, \
+                mock.patch.object(app, "log_event") as log_event:
+            app.ensure_proxy_cores_installed()
+        # sing-box 失败不妨碍 xray 安装；之后只重试失败的那个。
+        self.assertEqual(attempts, ["sing-box", "xray", "sing-box"])
+        wait.assert_called_once_with(app.CORE_AUTO_INSTALL_RETRY_DELAYS[0])
+        self.assertIn("稍后重试", log_event.call_args.args[0])
+
+    def test_bridge_waiting_for_restore_is_not_logged_as_unexpected_exit(self):
+        state = app.empty_state()
+        state["bridges"] = [
+            {"id": "pending", "node_id": "a", "node_name": "A", "status": "starting", "pid": None, "enabled": True},
+            {"id": "crashed", "node_id": "b", "node_name": "B", "status": "running", "pid": 123, "enabled": True},
+        ]
+        zero = {"upload_bytes": 0, "download_bytes": 0}
+        with mock.patch.object(app, "load_state", return_value=state), \
+                mock.patch.object(app, "save_state"), \
+                mock.patch.object(app, "live_bridge_traffic_snapshot", return_value=None), \
+                mock.patch.object(app, "log_event") as log_event:
+            app.persist_stopped_bridges({"pending": zero, "crashed": zero}, disable=False)
+        self.assertEqual([call.args[0] for call in log_event.call_args_list], ["运行中代理「B」意外退出"])
+        self.assertNotIn("health", state["bridges"][0])
+
     def test_concurrent_node_tests_get_distinct_local_ports(self):
         # 端口探测不占位：核心开始监听之前，并发的测速不能拿到同一个端口。
         with mock.patch.object(app, "next_free_port", side_effect=lambda start: start):

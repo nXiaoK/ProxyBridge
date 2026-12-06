@@ -4266,9 +4266,31 @@ def ensure_core_installed(core: str) -> str:
         return installed
 
 
+# 自动安装核心失败后的重试间隔（秒）：GitHub 限流或网络抖动通常是暂时的，不应要求重启程序。
+CORE_AUTO_INSTALL_RETRY_DELAYS = (30, 120, 600)
+
+
 def ensure_proxy_cores_installed() -> None:
-    for core in ("sing-box", "xray"):
-        ensure_core_installed(core)
+    """安装缺少的核心：一个核心失败不影响另一个，失败的稍后重试几次。"""
+    pending = ["sing-box", "xray"]
+    for delay in (0, *CORE_AUTO_INSTALL_RETRY_DELAYS):
+        if delay and SHUTTING_DOWN.wait(delay):
+            return
+        errors: list[str] = []
+        for core in list(pending):
+            try:
+                ensure_core_installed(core)
+                pending.remove(core)
+            except Exception as exc:
+                errors.append(f"{core}：{exc}")
+        if not pending:
+            return
+        retrying = delay != CORE_AUTO_INSTALL_RETRY_DELAYS[-1]
+        log_event(
+            f"自动安装代理核心失败（{'稍后重试' if retrying else '已停止重试，可在核心管理中手动安装'}）:{'；'.join(errors)}",
+            level="warn" if retrying else "error",
+            category="核心",
+        )
 
 
 def start_core_auto_install() -> None:
@@ -4280,15 +4302,16 @@ def start_core_auto_install() -> None:
     CORE_AUTO_INSTALL_STARTED.set()
 
     def worker() -> None:
-        try:
-            ensure_proxy_cores_installed()
-        except Exception as exc:
-            log_event(f"自动安装代理核心失败:{exc}", level="error", category="核心")
         # 指纹内核只从离线包安装；没有离线包时仍由用户在内核管理中下载。
+        # 放在核心之前：核心下载失败会等待重试，不应拖住本地离线包的安装。
         try:
             install_bundled_fingerprint_kernel()
         except Exception as exc:
             log_event(f"从离线包安装指纹内核失败:{exc}", level="error", category="浏览器")
+        try:
+            ensure_proxy_cores_installed()
+        except Exception as exc:
+            log_event(f"自动安装代理核心失败:{exc}", level="error", category="核心")
 
     threading.Thread(target=worker, name="proxy-core-auto-install", daemon=True).start()
 
@@ -8468,7 +8491,14 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             bridge["node_name"] = current_node.get("name")
             bridge["protocol"] = current_node.get("protocol")
             bridge["region"] = current_node.get("region")
-            state["bridges"] = [b for b in state["bridges"] if b.get("id") != bridge_id]
+            # 同一节点换了端口或核心启动（例如这次改用临时端口）时，旧的已停止记录不再保留，
+            # 否则列表里同一个节点会出现两条。
+            state["bridges"] = [
+                b
+                for b in state["bridges"]
+                if b.get("id") != bridge_id
+                and (b.get("node_id") != node_id or b.get("status") in ACTIVE_BRIDGE_STATUSES)
+            ]
             state["bridges"].append(bridge)
             save_state(state)
         return bridge
@@ -11166,6 +11196,9 @@ def persist_stopped_bridges(
             }
             if disable:
                 updates["enabled"] = False
+            elif bridge.get("status") == "starting" and not bridge.get("pid"):
+                # 程序启动后等待恢复的代理：本次运行里还没启动过，不是意外退出，稍后由恢复流程启动。
+                pass
             elif not SHUTTING_DOWN.is_set():
                 updates["health"] = {"status": "error", "checked_at": stopped_at,
                                      "error": "代理核心或监听器意外退出"}
@@ -14949,7 +14982,14 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 error_response(self, ValueError("未知 API"), 404)
         except (urllib.error.URLError, TimeoutError) as exc:
-            error_response(self, RuntimeError(f"订阅拉取失败：{exc}"), 502)
+            # 这里汇总各接口的联网失败，按接口说明是哪一步失败，避免把检查更新说成订阅拉取。
+            if self.path.startswith("/api/subscriptions"):
+                action = "订阅拉取失败"
+            elif self.path.startswith("/api/update"):
+                action = "检查更新失败"
+            else:
+                action = "联网请求失败"
+            error_response(self, RuntimeError(f"{action}：{exc}"), 502)
         except Exception as exc:
             error_response(self, exc, 400)
 
