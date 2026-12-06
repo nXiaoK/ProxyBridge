@@ -423,6 +423,17 @@ class UpdateManagerTests(unittest.TestCase):
         self.assertIsNone(app_payload.load_active(self.work))
         self.assertIsNone(manager.shell_request())
 
+    def test_base_version_without_build_number_reports_release_as_unverified(self) -> None:
+        # Docker 镜像和源码运行只有 0.3.0；按 SemVer 它高于 0.3.0-build.21，不能因此永远显示“已是最新”。
+        release = FakeRelease(self.base / "release", "0.3.0-build.21")
+        snapshot = self.manager(release, current="0.3.0").check()
+        self.assertTrue(snapshot["available"])
+        self.assertTrue(snapshot["unverified"])
+        self.assertEqual(snapshot["mode"], "manual")
+        self.assertIn("没有构建序号", snapshot["reason"])
+        self.assertFalse(self.manager(release, current="0.3.1").check()["available"])
+        self.assertFalse(self.manager(release, current="0.3.0-build.21").check()["available"])
+
     def test_apply_rejects_changed_latest_version_and_up_to_date(self) -> None:
         release = FakeRelease(self.base / "release", "0.3.0-build.12")
         manager = self.manager(release, env=self.shell_env())

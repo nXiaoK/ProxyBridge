@@ -2,6 +2,10 @@ services:
   proxybridge:
     build:
       context: .
+      args:
+        # 可选：与所用代码对应的完整发布版本号（例如 0.3.0-build.21），用于「软件更新」准确判断是否有新版本。
+        # 留空时使用 VERSION 里的基础版本号，界面只能提示“可能有新版本”。修改后需要重新构建镜像。
+        PROXY_BRIDGE_VERSION: ${PROXY_BRIDGE_VERSION:-}
     image: proxybridge:local
     container_name: proxybridge
     init: true

@@ -1109,6 +1109,7 @@ function updateStatusSummary(update) {
       : "";
     if (update.mode === "payload") return { pill: "有新版本", tone: "is-ok", text: `${failure}可直接更新到 v${latest}，只替换后端与界面文件，约需数秒并会重启后端。` };
     if (update.mode === "shell") return { pill: "有新版本", tone: "is-ok", text: `${failure}v${latest} 包含外壳更新，将下载完整程序并自动重新启动 ProxyBridge。` };
+    if (update.unverified) return { pill: "可能有新版本", tone: "is-idle", text: `最新发布版本是 v${latest}。${update.reason}` };
     return { pill: "有新版本", tone: "is-ok", text: `${failure}发现 v${latest}。${update.reason || "请前往发布页下载"}` };
   }
   const message = update.message ? `${update.message}。` : "";
@@ -1159,7 +1160,8 @@ function noteUpdateStatus(previous, update) {
     updateReloadFromVersion = "";
     showToast(update.error, "error");
   }
-  const latest = update?.available ? update.latest?.version : "";
+  // 无法判断是否更新的情况只在设置页说明，不弹提示打扰。
+  const latest = update?.available && !update.unverified ? update.latest?.version : "";
   if (!latest) return;
   const key = `pb-update-notified-${latest}`;
   try {
@@ -1179,7 +1181,12 @@ async function checkForUpdates() {
   try {
     appState.update = await api("/api/update/check", {});
     renderUpdateSettings();
-    showToast(appState.update.available ? `发现新版本 v${appState.update.latest?.version}` : "当前已是最新版本");
+    const found = appState.update;
+    showToast(!found.available
+      ? "当前已是最新版本"
+      : found.unverified
+        ? `最新发布版本是 v${found.latest?.version}，当前版本没有构建序号，无法判断是否需要更新`
+        : `发现新版本 v${found.latest?.version}`);
   } catch (error) {
     showToast(error.message, "error");
     await loadStatus({ forceFresh: true }).catch(() => {});

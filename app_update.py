@@ -434,6 +434,19 @@ class UpdateManager:
             return f"没有写入 {path.parent} 的权限，请手动下载新版本替换"
         return ""
 
+    def _release_may_be_newer(self, latest: str) -> bool:
+        current = app_payload.parse_version(self.current_version)
+        candidate = app_payload.parse_version(latest)
+        if current is None or candidate is None:
+            return False
+        return (
+            not current[3]
+            and current[:3] == candidate[:3]
+            and len(candidate[3]) == 2
+            and candidate[3][0] == "build"
+            and candidate[3][1].isdigit()
+        )
+
     def _plan(self, release: dict[str, Any] | None) -> dict[str, Any]:
         if not release:
             return {"available": False, "mode": "", "reason": ""}
@@ -443,7 +456,17 @@ class UpdateManager:
         except ValueError:
             newer = False
         if not newer:
-            return {"available": False, "mode": "", "reason": ""}
+            if not self._release_may_be_newer(latest):
+                return {"available": False, "mode": "", "reason": ""}
+            # 源码运行或自行构建的 Docker 镜像只有基础版本号（如 0.3.0），而发布版本都带构建序号
+            # （如 0.3.0-build.21）。按 SemVer 前者更高，会永远显示「已是最新」；这里改为如实提示无法判断。
+            return {
+                "available": True,
+                "unverified": True,
+                "mode": "manual",
+                "reason": f"当前版本没有构建序号，无法判断是否已包含该版本。{self._manual_reason()}",
+                "previous_failure": None,
+            }
         manifest = release.get("manifest")
         kind = self.shell_kind()
         mode, reason = "manual", ""
