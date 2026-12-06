@@ -1403,6 +1403,23 @@ class ParserTests(unittest.TestCase):
         payload, status = respond.call_args.args[1:]
         self.assertEqual((payload["code"], payload["instance_id"], status), ("port_conflict", "browser-1", 409))
 
+    def test_windows_listener_lookup_parses_netstat_and_tasklist(self):
+        netstat = (
+            "  Proto  Local Address          Foreign Address        State           PID\n"
+            "  TCP    127.0.0.1:21338        127.0.0.1:50000        ESTABLISHED     99\n"
+            "  TCP    0.0.0.0:21338          0.0.0.0:0              ABHÖREN         8332\n"
+            "  TCP    [::]:21339             [::]:0                 LISTENING       7\n"
+        )
+        rows = {
+            8332: '"a,b listener.exe","8332","Console","1","10,240 K"\n',
+            7: "INFO: No tasks are running which match the specified criteria.\n",
+        }
+        # 状态列被翻译、进程名带逗号和空格时仍能识别；已建立的连接不算监听。
+        self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get), (8332, "a,b listener.exe"))
+        # 进程已退出：只有 PID，没有名称。
+        self.assertEqual(app._parse_windows_listener(netstat, 21339, rows.get), (7, ""))
+        self.assertEqual(app._parse_windows_listener(netstat, 21340, rows.get), (0, ""))
+
     def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
         if os.name == "nt":
             self.assertFalse(app.port_only_held_by_closed_connections(21080))

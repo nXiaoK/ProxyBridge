@@ -7603,30 +7603,62 @@ def fixed_port_for_node(node_id: str) -> int:
     return start + int.from_bytes(digest[:8], "big") % (end - start + 1)
 
 
+def _parse_windows_listener(netstat_output: str, port: int, tasklist: Any) -> tuple[int, str]:
+    """从 netstat -ano 的输出里找出监听 port 的进程；tasklist(pid) 返回该进程的 CSV 行。"""
+    pid = 0
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        # 监听行形如 "TCP 0.0.0.0:21080 0.0.0.0:0 LISTENING 1234"。状态一列随系统语言翻译，
+        # 所以按“对端端口为 0”识别监听行，不匹配 LISTENING 这个词。
+        if (
+            len(parts) >= 4
+            and parts[0].upper() == "TCP"
+            and parts[1].rsplit(":", 1)[-1] == str(port)
+            and parts[2].rsplit(":", 1)[-1] == "0"
+        ):
+            pid = safe_int(parts[-1], 0)
+            if pid > 0:
+                break
+    if pid <= 0:
+        return 0, ""
+    name = ""
+    try:
+        # 进程名可能含逗号或空格，按 CSV 规则解析而不是直接按逗号切分。
+        row = next(csv.reader((tasklist(pid) or "").strip().splitlines()), [])
+    except csv.Error:
+        row = []
+    # 没有匹配进程时 tasklist 输出一行提示文字，不是进程名。
+    if len(row) >= 2 and safe_int(row[1], 0) == pid:
+        name = row[0].strip()
+    return pid, name
+
+
 def _listening_process(port: int) -> tuple[int, str]:
     """查出监听该 TCP 端口的进程 (pid, 进程名)；查不到返回 (0, "")。只用系统自带命令，失败不抛错。"""
 
     def run(command: list[str]) -> str:
         try:
             completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=3, check=False, **_popen_kwargs()
+                command,
+                capture_output=True,
+                text=True,
+                # Windows 命令行工具按 OEM 代码页输出；解码失败的字符替换掉，不让进程名查询报错。
+                encoding="oem" if os.name == "nt" else None,
+                errors="replace",
+                timeout=3,
+                check=False,
+                **_popen_kwargs(),
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, LookupError, subprocess.SubprocessError):
             return ""
         return completed.stdout or ""
 
     if os.name == "nt":
-        pid = 0
-        for line in run(["netstat", "-ano", "-p", "TCP"]).splitlines():
-            parts = line.split()
-            if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port):
-                pid = safe_int(parts[4], 0)
-                break
-        if pid <= 0:
-            return 0, ""
-        row = run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]).strip().splitlines()
-        name = row[0].split(",")[0].strip('"') if row and row[0].startswith('"') else ""
-        return pid, name
+        return _parse_windows_listener(
+            run(["netstat", "-ano", "-p", "TCP"]),
+            port,
+            lambda pid: run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]),
+        )
     pid, name = 0, ""
     for line in run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"]).splitlines():
         if line.startswith("p") and not pid:
@@ -8121,6 +8153,11 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         if listen_host != LOCAL_PROXY_LISTEN_HOST
         else is_port_free(preferred_port)
     )
+    if port_free and os.name == "nt":
+        # Windows 允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，绑定探测发现不了，
+        # 所以再查一次监听表，避免两个程序同时监听同一端口。
+        holder_pid, _holder_name = _listening_process(preferred_port)
+        port_free = holder_pid in (0, os.getpid())
     if not port_free and not plan.get("require_exact_port"):
         # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
         port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
