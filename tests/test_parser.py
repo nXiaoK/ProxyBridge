@@ -1426,6 +1426,19 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
         self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
 
+    def test_xray_stream_settings_ignore_vmess_cipher_and_omit_removed_tls_flag(self):
+        vmess = {"protocol": "vmess", "server": "a.example", "security": "auto", "settings": {"security": "auto"}}
+        self.assertEqual(app.xray_stream_settings(vmess)["security"], "none")
+        vmess_tls = {**vmess, "settings": {"security": "auto", "tls": True, "sni": "a.example"}}
+        stream = app.xray_stream_settings(vmess_tls)
+        self.assertEqual(stream["security"], "tls")
+        # 新版 Xray 见到 allowInsecure 字段就拒绝启动：不需要时不写。
+        self.assertNotIn("allowInsecure", stream["tlsSettings"])
+        insecure = {"protocol": "trojan", "server": "a.example", "security": "tls", "settings": {"allow_insecure": True}}
+        self.assertIs(app.xray_stream_settings(insecure)["tlsSettings"]["allowInsecure"], True)
+        self.assertIn("sing-box", app.explain_core_failure('The feature "allowInsecure" has been removed and migrated'))
+        self.assertEqual(app.explain_core_failure("other"), "other")
+
     def test_concurrent_node_tests_get_distinct_local_ports(self):
         # 端口探测不占位：核心开始监听之前，并发的测速不能拿到同一个端口。
         with mock.patch.object(app, "next_free_port", side_effect=lambda start: start):

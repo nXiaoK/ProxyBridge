@@ -7955,7 +7955,10 @@ def xray_stream_settings(node: dict[str, Any]) -> dict[str, Any]:
     settings = node.get("settings") or {}
     transport = guess_transport({}, str(node.get("transport") or "")) or "tcp"
     security = str(node.get("security") or "").lower()
-    stream: dict[str, Any] = {"network": transport, "security": security or "none"}
+    if security not in {"tls", "reality"}:
+        # VMess 的加密方式（auto、aes-128-gcm 等）也存在 security 字段里，它不是传输层安全。
+        security = "tls" if truthy(settings.get("tls")) else "none"
+    stream: dict[str, Any] = {"network": transport, "security": security}
     if stream["security"] == "reality":
         reality: dict[str, Any] = {}
         server_name = settings.get("sni") or settings.get("host") or node.get("server")
@@ -7973,8 +7976,10 @@ def xray_stream_settings(node: dict[str, Any]) -> dict[str, Any]:
     elif stream["security"] == "tls":
         stream["tlsSettings"] = {
             "serverName": settings.get("sni") or settings.get("host") or node.get("server"),
-            "allowInsecure": truthy(settings.get("allow_insecure")),
         }
+        if truthy(settings.get("allow_insecure")):
+            # 新版 Xray 已移除 allowInsecure，出现该字段就拒绝启动，所以只在需要时写入。
+            stream["tlsSettings"]["allowInsecure"] = True
         if settings.get("fingerprint"):
             stream["tlsSettings"]["fingerprint"] = settings["fingerprint"]
     if transport == "ws":
@@ -8170,6 +8175,13 @@ def bind_child_to_backend_lifetime(process: Any) -> None:
             kernel32.AssignProcessToJobObject(job_handle, int(handle))
     except Exception:
         pass
+
+
+def explain_core_failure(message: str) -> str:
+    """把核心输出里已知的、用户看不懂的失败原因换成可操作的中文说明。"""
+    if '"allowInsecure" has been removed' in message:
+        return "当前 Xray 版本已移除「跳过证书验证」，该节点请改用 sing-box 核心启动"
+    return message
 
 
 def terminate_process(process: subprocess.Popen) -> None:
@@ -8391,7 +8403,7 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             log_pump.start()
         core_started = wait_for_port(core_port, timeout=2.5)
         if process.poll() is not None:
-            error = read_tail(log_path)
+            error = explain_core_failure(read_tail(log_path))
             raise CoreStartError(error or f"{core} 启动失败")
         if not core_started:
             raise CoreStartError("核心内部端口启动超时")
@@ -13252,11 +13264,11 @@ def test_node(
                 break
         if not port_ready:
             if process.poll() is not None:
-                raise RuntimeError(read_tail(log_path) or f"{core} 启动失败")
+                raise RuntimeError(explain_core_failure(read_tail(log_path)) or f"{core} 启动失败")
             raise RuntimeError("本地 SOCKS5 测试端口启动超时")
         if process.poll() is not None:
             # 端口有响应但本次的核心已退出：响应来自别的程序，不能当作本节点的结果。
-            raise RuntimeError(read_tail(log_path) or f"{core} 启动失败")
+            raise RuntimeError(explain_core_failure(read_tail(log_path)) or f"{core} 启动失败")
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("测速已取消")
         target_url = str(payload.get("target_url") or "").strip()
