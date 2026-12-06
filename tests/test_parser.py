@@ -1426,6 +1426,23 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
         self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
 
+    def test_core_children_are_bound_to_backend_lifetime_on_windows_only(self):
+        process = mock.Mock(_handle=1234)
+        kernel32 = mock.Mock()
+        with mock.patch.object(app, "_windows_child_job", return_value=(kernel32, 77)) as job:
+            app.bind_child_to_backend_lifetime(process)
+            if os.name != "nt":
+                job.assert_not_called()
+            with mock.patch.object(app.os, "name", "nt"):
+                app.bind_child_to_backend_lifetime(process)
+                kernel32.AssignProcessToJobObject.assert_called_with(77, 1234)
+                # 测试替身没有句柄、或 Job 创建失败时退回原有行为，不报错。
+                kernel32.reset_mock()
+                app.bind_child_to_backend_lifetime(object())
+                job.return_value = None
+                app.bind_child_to_backend_lifetime(process)
+                kernel32.AssignProcessToJobObject.assert_not_called()
+
     def test_windows_port_checks_detect_wildcard_listeners_and_ignore_residue(self):
         context_socket = mock.MagicMock()
         bound_socket = context_socket.__enter__.return_value
