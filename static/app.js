@@ -340,7 +340,7 @@ function renderNodeDetailDrawer() {
   // 地区选项以服务端目录为准，避免界面提供后端不接受的代码；空值表示自动识别。
   const regionOptions = [...appState.regions, { code: "ZZ", name: "未分类" }];
   const history = Array.isArray(appState.nodeHistories[node.id]) ? appState.nodeHistories[node.id] : (Array.isArray(tests?.history) ? tests.history.slice().reverse() : (tests ? [tests] : []));
-  if (currentNodeDetailTab === "overview") content.innerHTML = `<div class="detail-stat-grid"><div><span>地区</span><strong>${escapeHtml(node.region_code || node.region || "未分类")}</strong></div><div><span>协议</span><strong>${escapeHtml([node.protocol, node.transport, node.security].filter(Boolean).join(" · ") || "—")}</strong></div><div><span>延迟</span><strong>${escapeHtml(tests?.ok ? `${tests.latency_ms} ms` : tests ? "测速失败" : "未测试")}</strong></div></div><section class="drawer-section"><h3>入口服务器</h3><code>${escapeHtml(`${node.server}:${node.port}`)}</code></section><section class="drawer-section"><h3>实际出口</h3>${nodeExitSummary(tests)}</section><section class="drawer-section"><h3>备注</h3><p>${escapeHtml(node.remark || "暂无备注")}</p></section><section class="drawer-section"><h3>运行状态</h3><p>${bridge ? `本地端口 :${escapeHtml(bridge.port)} · SOCKS5 与 HTTP 可用` : "当前未运行"}</p><button class="row-button" data-action="${bridge ? "copy" : "start"}" ${bridge ? `data-text="${escapeHtml(bridge.socks_url)}"` : `data-node="${escapeHtml(node.id)}"`}>${bridge ? "复制 SOCKS5 地址" : "启动节点"}</button></section>`;
+  if (currentNodeDetailTab === "overview") content.innerHTML = `<div class="detail-stat-grid"><div><span>地区</span><strong>${escapeHtml(node.region_code || node.region || "未分类")}</strong></div><div><span>协议</span><strong>${escapeHtml([node.protocol, node.transport, node.security].filter(Boolean).join(" · ") || "—")}</strong></div><div><span>延迟</span><strong>${escapeHtml(tests?.ok ? `${tests.latency_ms} ms` : tests ? "测速失败" : "未测试")}</strong></div></div><section class="drawer-section"><h3>入口服务器</h3><code>${escapeHtml(`${node.server}:${node.port}`)}</code></section><section class="drawer-section"><h3>实际出口</h3>${nodeExitSummary(tests)}</section><section class="drawer-section"><h3>备注</h3><p>${escapeHtml(node.remark || "暂无备注")}</p></section><section class="drawer-section"><h3>运行状态</h3><p>${bridge ? `本地端口 :${escapeHtml(bridge.port)} · SOCKS5 与 HTTP 可用${node.fixed_port && Number(bridge.port) !== Number(node.fixed_port) ? ` · 临时端口（固定端口 ${escapeHtml(node.fixed_port)} 启动时被占用）` : ""}` : `当前未运行${node.fixed_port ? ` · 固定端口 ${escapeHtml(node.fixed_port)}` : ""}`}</p><button class="row-button" data-action="${bridge ? "copy" : "start"}" ${bridge ? `data-text="${escapeHtml(bridge.socks_url)}"` : `data-node="${escapeHtml(node.id)}"`}>${bridge ? "复制 SOCKS5 地址" : "启动节点"}</button></section>`;
   else if (currentNodeDetailTab === "browsers") content.innerHTML = `<div class="drawer-browser-list">${browserInstancesForNode(node.id).length ? browserInstancesForNode(node.id).map((instance) => `<div class="drawer-browser-row"><div><strong>${escapeHtml(instance.label || instance.name || "浏览器")}</strong><span>${escapeHtml(browserStatusLabel(instance.status))} · ${escapeHtml(formatTime(browserUi.browserInstanceLastUsedAt(instance)))}</span></div><button class="row-button" data-action="open-browser-config" data-instance="${escapeHtml(instance.id)}">配置</button><button class="row-button" data-action="${["running", "starting", "stopping"].includes(instance.status) ? "stop-browser-instance" : "launch-browser-instance"}" data-instance="${escapeHtml(instance.id)}" data-node="${escapeHtml(node.id)}">${["running", "starting", "stopping"].includes(instance.status) ? "停止" : "启动"}</button><button class="icon-button danger" data-action="delete-browser-instance" data-instance="${escapeHtml(instance.id)}" aria-label="删除浏览器记录">×</button></div>`).join("") : `<div class="compact-empty">此节点还没有浏览器记录。</div>`}</div>${node.browser_preserved ? `<p class="text-warning">该节点已从订阅中移除，仅为浏览器记录保留。请在浏览器配置中换绑到当前订阅的节点。</p>` : `<button class="toolbar-button" data-action="open-browser-create" data-node="${escapeHtml(node.id)}">新建浏览器记录…</button>`}`;
   else if (currentNodeDetailTab === "history") content.innerHTML = history.length ? `<div class="test-history-list">${history.map((item) => `<div><span class="state-dot ${item.ok ? "is-ok" : "is-error"}"></span><strong>${item.ok ? `${escapeHtml(item.latency_ms)} ms` : "失败"}</strong><span>${escapeHtml(item.message || "测速完成")}${item.exit?.ip ? ` · 出口 ${escapeHtml(item.exit.ip)}` : ""}</span><time>${escapeHtml(formatTime(item.tested_at || item.ts || item.at))}</time></div>`).join("")}</div><button class="toolbar-button" data-action="test" data-node="${escapeHtml(node.id)}">重新测速</button>` : `<div class="compact-empty">暂无测速历史。<button class="toolbar-button" data-action="test" data-node="${escapeHtml(node.id)}">立即测速</button></div>`;
   else content.innerHTML = `<form class="node-config-form" id="nodeDetailForm"><label><span>地区覆盖</span><select id="nodeDetailRegion"><option value="">自动识别</option>${regionOptions.map(({ code, name }) => `<option value="${escapeHtml(code)}" ${node.region_override === code ? "selected" : ""}>${escapeHtml(code)} · ${escapeHtml(name)}</option>`).join("")}</select></label><label><span>备注名</span><input id="nodeDetailRemark" maxlength="500" value="${escapeHtml(node.remark || "")}" placeholder="用于识别节点的自定义备注"></label><label><span>首选核心</span><select data-core-select="${escapeHtml(node.id)}" ${bridge ? "disabled" : ""}>${coreOptions.map((core) => `<option value="${escapeHtml(core)}" ${core === node.preferred_core ? "selected" : ""}>${escapeHtml(core)}</option>`).join("")}</select></label><label class="sync-checkbox"><input type="checkbox" data-core-fallback="${escapeHtml(node.id)}" ${node.fallback_enabled ? "checked" : ""} ${bridge ? "disabled" : ""}><span>首选核心失败后尝试备用核心</span></label><label class="sync-checkbox"><input id="nodeDetailFavorite" type="checkbox" ${node.favorite ? "checked" : ""}><span>收藏节点并置顶</span></label><button class="primary-button" type="button" data-action="save-node-details" data-node="${escapeHtml(node.id)}">保存详情</button></form><details class="technical-details"><summary>技术信息</summary><dl><dt>节点 ID</dt><dd><code>${escapeHtml(node.id)}</code></dd><dt>服务器</dt><dd><code>${escapeHtml(`${node.server}:${node.port}`)}</code></dd><dt>核心回退</dt><dd>${node.fallback_enabled ? "已启用" : "关闭"}</dd></dl></details>`;
@@ -487,9 +487,47 @@ async function api(path, body = null, { signal } = {}) {
   }
   const payload = await response.json();
   if (!response.ok || payload.error) {
-    throw new Error(payload.error || `HTTP ${response.status}`);
+    const error = new Error(payload.error || `HTTP ${response.status}`);
+    // 带结构化信息的错误（如端口冲突）保留原始响应，供调用方进一步处理。
+    error.payload = payload;
+    throw error;
   }
   return payload;
+}
+
+// 会启动节点本地代理的请求（启动节点、启动浏览器）。每个节点使用按节点信息算出的固定端口；
+// 端口被占用时说明占用方，由用户决定是否只在这一次改用临时端口。
+async function apiWithPortFallback(path, payload) {
+  try {
+    return await api(path, payload);
+  } catch (error) {
+    const conflict = error.payload?.code === "port_conflict" ? error.payload : null;
+    if (!conflict) throw error;
+    const node = nodeById(payload.node_id);
+    const holder = conflict.holder || {};
+    const advice = holder.kind === "bridge"
+      ? `可以先停止「${holder.node_name}」再启动。`
+      : holder.kind === "process"
+        ? `可以先退出该程序${holder.pid ? `（PID ${holder.pid}）` : ""}再启动。`
+        : "可以先释放该端口再启动。";
+    const confirmed = await confirmAction(
+      `「${node?.name || "该节点"}」的${conflict.fixed ? "固定" : ""}端口 ${conflict.port} 已被${holder.description || "其他程序"}占用。`,
+      {
+        title: "端口被占用",
+        confirmLabel: "这次改用临时端口",
+        details: `${advice}\n也可以只在这一次改用相邻的空闲端口启动；下次启动仍会优先使用固定端口 ${conflict.port}。`,
+      }
+    );
+    if (!confirmed) throw error;
+    // 启动浏览器时后端已建好记录，重试沿用同一条记录，避免再新建一条。
+    const retry = { ...payload, allow_port_fallback: true };
+    if (conflict.instance_id) retry.instance_id = conflict.instance_id;
+    return api(path, retry);
+  }
+}
+
+function startBridge(payload) {
+  return apiWithPortFallback("/api/bridges/start", payload);
 }
 
 function logQueryParams(kind, { includePage = true, format = "" } = {}) {
@@ -1071,6 +1109,7 @@ function updateStatusSummary(update) {
       : "";
     if (update.mode === "payload") return { pill: "有新版本", tone: "is-ok", text: `${failure}可直接更新到 v${latest}，只替换后端与界面文件，约需数秒并会重启后端。` };
     if (update.mode === "shell") return { pill: "有新版本", tone: "is-ok", text: `${failure}v${latest} 包含外壳更新，将下载完整程序并自动重新启动 ProxyBridge。` };
+    if (update.unverified) return { pill: "可能有新版本", tone: "is-idle", text: `最新发布版本是 v${latest}。${update.reason}` };
     return { pill: "有新版本", tone: "is-ok", text: `${failure}发现 v${latest}。${update.reason || "请前往发布页下载"}` };
   }
   const message = update.message ? `${update.message}。` : "";
@@ -1121,7 +1160,8 @@ function noteUpdateStatus(previous, update) {
     updateReloadFromVersion = "";
     showToast(update.error, "error");
   }
-  const latest = update?.available ? update.latest?.version : "";
+  // 无法判断是否更新的情况只在设置页说明，不弹提示打扰。
+  const latest = update?.available && !update.unverified ? update.latest?.version : "";
   if (!latest) return;
   const key = `pb-update-notified-${latest}`;
   try {
@@ -1141,7 +1181,12 @@ async function checkForUpdates() {
   try {
     appState.update = await api("/api/update/check", {});
     renderUpdateSettings();
-    showToast(appState.update.available ? `发现新版本 v${appState.update.latest?.version}` : "当前已是最新版本");
+    const found = appState.update;
+    showToast(!found.available
+      ? "当前已是最新版本"
+      : found.unverified
+        ? `最新发布版本是 v${found.latest?.version}，当前版本没有构建序号，无法判断是否需要更新`
+        : `发现新版本 v${found.latest?.version}`);
   } catch (error) {
     showToast(error.message, "error");
     await loadStatus({ forceFresh: true }).catch(() => {});
@@ -2655,7 +2700,7 @@ async function batchStartNodes() {
   // 依次启动选中节点，保留各节点的失败原因供用户处理。
   for (const nodeId of selectedNodeIds) {
     try {
-      await api("/api/bridges/start", { node_id: nodeId, core: "auto" });
+      await startBridge({ node_id: nodeId, core: "auto" });
       successCount++;
     } catch (error) {
       console.error(`启动节点 ${nodeId} 失败:`, error);
@@ -4603,7 +4648,7 @@ async function startFastestNodes(nodes, count) {
   const errors = [];
   for (const node of candidates) {
     try {
-      await api("/api/bridges/start", { node_id: node.id, core: "auto" });
+      await startBridge({ node_id: node.id, core: "auto" });
       started += 1;
     } catch (error) {
       errors.push(`${node.name}: ${error.message}`);
@@ -4687,7 +4732,7 @@ function discardGeneralSettings() {
 }
 
 async function startNode(nodeId) {
-  const bridge = await api("/api/bridges/start", { node_id: nodeId, core: "auto" });
+  const bridge = await startBridge({ node_id: nodeId, core: "auto" });
   await loadStatus({ forceFresh: true });
   await copyText(bridge.socks_url);
 }
@@ -4732,7 +4777,7 @@ async function requestBrowserLaunch(nodeId, instanceId = "", credentials = null)
     payload.username = credentials.username;
     payload.password = credentials.password;
   }
-  return api("/api/browser/launch", payload);
+  return apiWithPortFallback("/api/browser/launch", payload);
 }
 
 async function launchBrowser(nodeId, instanceId = "", trigger = null) {
@@ -5273,9 +5318,32 @@ async function handleAction(event) {
     } else if (action === "start-last") {
       // 带 data-node 时只开启列表里的这一个节点，否则开启整组。
       const result = await api("/api/bridges/start-last", button.dataset.node ? { node_ids: [button.dataset.node] } : {});
+      let started = (result.started || []).length;
+      let failed = result.failed || [];
+      // 固定端口被占用的节点：和普通启动一样，问一次是否这一次改用临时端口。
+      const conflicts = failed.filter((item) => item.code === "port_conflict");
+      if (conflicts.length) {
+        await loadStatus({ forceFresh: true });
+        const confirmed = await confirmAction(
+          conflicts.length === 1
+            ? `「${conflicts[0].node_name || "该节点"}」的固定端口 ${conflicts[0].port} 已被占用。`
+            : `${conflicts.length} 个节点的固定端口已被占用。`,
+          {
+            title: "端口被占用",
+            confirmLabel: "这次改用临时端口",
+            details: `${conflicts.map((item) => `${item.node_name || "节点"}：${item.error}`).join("\n")}\n可以只在这一次改用空闲端口启动；下次启动仍会优先使用固定端口。`,
+          }
+        );
+        if (confirmed) {
+          const retry = await api("/api/bridges/start-last", {
+            node_ids: conflicts.map((item) => item.node_id),
+            allow_port_fallback: true,
+          });
+          started += (retry.started || []).length;
+          failed = failed.filter((item) => item.code !== "port_conflict").concat(retry.failed || []);
+        }
+      }
       await loadStatus({ forceFresh: true });
-      const started = (result.started || []).length;
-      const failed = result.failed || [];
       if (failed.length) {
         showToast(`已开启 ${started} 个节点，${failed.length} 个失败：${failed.map((item) => `${item.node_name || "节点"}（${item.error}）`).join("；")}`, "error");
       } else {
@@ -5291,7 +5359,7 @@ async function handleAction(event) {
       const bridge = appState.bridges.find((item) => item.id === button.dataset.id);
       if (!await confirmAction(`重启「${bridge?.node_name || "本地代理"}」会中断现有连接并关闭关联浏览器；Profile、Cookie 和登录态会保留。`, { title: "重启本地代理", confirmLabel: "重启" })) return;
       const stopped = await api("/api/bridges/stop", { id: button.dataset.id });
-      await api("/api/bridges/start", { node_id: button.dataset.node, core: "auto" });
+      await startBridge({ node_id: button.dataset.node, core: "auto" });
       await loadStatus({ forceFresh: true });
       showToast(stopped.killed_browsers ? "已重启服务，关联浏览器已关闭" : "已重启服务");
     } else if (action === "refresh-sub") {

@@ -99,39 +99,34 @@ class WorkspaceFeatureTests(unittest.TestCase):
 
         def fake_start(request: dict) -> dict:
             calls.append(dict(request))
-            if request.get("port"):
-                raise RuntimeError("端口已被占用")
             return {"id": "new", "node_id": request["node_id"], "node_name": "HK-fast", "socks_url": "socks5://x"}
 
-        # 只启动已停止且仍存在的节点；上次的端口不可用时改为自动分配端口。
+        # 只启动已停止且仍存在的节点；不指定端口，由节点的固定端口决定。
         with mock.patch.object(app, "start_bridge", side_effect=fake_start):
             result = app.start_last_session()
-        self.assertEqual(calls, [{"node_id": hk, "core": "auto", "port": 21001}, {"node_id": hk, "core": "auto"}])
+        self.assertEqual(calls, [{"node_id": hk, "core": "auto", "allow_port_fallback": False}])
         self.assertEqual((len(result["started"]), result["skipped"], result["missing"], result["failed"]), (1, 1, 1, []))
 
-        # 原端口被占用的节点排到最后再自动分配，不会抢走后面节点上次用的端口。
-        run(ph, 21003, "stopped")
-        taken: set[int] = set()
-        order: list[tuple[str, int]] = []
-
-        def allocating_start(request: dict) -> dict:
-            port = request.get("port")
-            if port == 21003:
-                raise RuntimeError("端口已被占用")
-            port = port or next(candidate for candidate in range(21001, 21010) if candidate not in taken | {21003})
-            taken.add(port)
-            order.append((request["node_id"], port))
-            return {"id": f"b-{port}", "node_id": request["node_id"], "node_name": "", "port": port}
-
-        with mock.patch.object(app, "start_bridge", side_effect=allocating_start):
-            app.start_last_session()
-        self.assertEqual(order, [(hk, 21001), (ph, 21002)])
-        # 状态接口带上识别节点所需的信息，并保留记住的原端口。
+        # 状态接口带上识别节点所需的信息，端口显示为节点的固定端口。
         shown = {item["node_id"]: item for item in app.last_session_payload(app.load_state())["items"]}
         self.assertEqual((shown[ph]["node_name"], shown[ph]["region"], shown[ph]["region_code"], shown[ph]["port"]),
-                         ("PH-fast", "菲律宾", "PH", 21003))
+                         ("PH-fast", "菲律宾", "PH", app.fixed_port_for_node(ph)))
         self.assertEqual(shown[hk]["protocol"], "vless")
         self.assertGreater(shown[hk]["started_at"], 0)
+
+        # 固定端口被占用的节点不自动换端口，占用方写进失败原因，其余节点照常启动。
+        run(ph, 21003, "stopped")
+        conflict = app.PortConflictError(21003, {"description": "程序「nginx」（PID 4321）"}, fixed=True)
+        with mock.patch.object(app, "start_bridge", side_effect=[conflict, {"id": "b", "node_id": hk}]):
+            partial = app.start_last_session()
+        self.assertEqual([item["node_id"] for item in partial["started"]], [hk])
+        self.assertEqual(partial["failed"][0]["error"], "固定端口 21003 已被程序「nginx」（PID 4321）占用")
+        # 冲突带上标记，界面据此询问是否改用临时端口；确认后只重试这些节点并允许换端口。
+        self.assertEqual((partial["failed"][0]["code"], partial["failed"][0]["port"]), ("port_conflict", 21003))
+        calls.clear()
+        with mock.patch.object(app, "start_bridge", side_effect=fake_start):
+            app.start_last_session([ph], allow_port_fallback=True)
+        self.assertEqual(calls, [{"node_id": ph, "core": "auto", "allow_port_fallback": True}])
 
         with mock.patch.object(app, "start_bridge", side_effect=RuntimeError("核心启动失败")):
             failed = app.start_last_session()

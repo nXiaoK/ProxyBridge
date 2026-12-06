@@ -2075,6 +2075,8 @@ tbody .row-actions .row-button {
   -webkit-backdrop-filter: blur(16px);
 }
 .modal-backdrop[hidden] { display: none; }
+/* 确认框可能从其他弹窗里触发（如启动浏览器时端口被占用），必须盖在它们上面。 */
+#confirmDialog { z-index: 190; }
 .core-log-modal {
   width: min(920px, 100%);
   height: min(760px, calc(100dvh - 48px));

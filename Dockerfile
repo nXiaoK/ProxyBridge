@@ -26,6 +26,11 @@ RUN python -m pip install --no-cache-dir -r /tmp/requirements.txt
 COPY --chown=proxybridge:proxybridge app.py webdav_sync.py remote_browser.py browser_fingerprint.py ./
 # VERSION 是基础版本唯一来源；解析模块允许发布构建通过环境变量覆盖完整版本。
 COPY --chown=proxybridge:proxybridge VERSION proxybridge_version.py ./
+# 构建参数 PROXY_BRIDGE_VERSION：可选，填写与所用代码对应的完整发布版本号（例如 0.3.0-build.21）。
+# 留空时使用 VERSION 里的基础版本号，「软件更新」只能提示“可能有新版本”，无法确认是否已是最新。
+# 取值必须是 SemVer，格式错误会导致容器启动失败。
+ARG PROXY_BRIDGE_VERSION=""
+ENV PROXY_BRIDGE_VERSION=${PROXY_BRIDGE_VERSION}
 # 软件更新模块：Docker 中只用于检查并提示新版本，不会自动安装。
 COPY --chown=proxybridge:proxybridge app_update.py app_payload.py ./
 COPY --chown=proxybridge:proxybridge static ./static

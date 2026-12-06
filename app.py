@@ -267,6 +267,9 @@ TRAFFIC_TABLE: dict[str, dict[str, int]] = {}
 REQUEST_LOG_PENDING_UPDATES: dict[str, dict[str, Any]] = {}
 REQUEST_LOG_TERMINAL_STATUSES = frozenset({"closed", "failed"})
 TEST_PROCESS_TABLE: dict[str, subprocess.Popen] = {}
+# 并发测速时已分配、但测速核心可能还没开始监听的本地端口；测速结束后释放。
+TEST_PORT_RESERVATIONS: set[int] = set()
+TEST_PORT_LOCK = threading.Lock()
 SPEED_TEST_TASKS: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
 SPEED_TEST_CANCEL_EVENTS: dict[str, threading.Event] = {}
 SUBSCRIPTION_REFRESH_TASKS: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
@@ -576,6 +579,19 @@ class Node:
 
 class CoreStartError(RuntimeError):
     pass
+
+
+class PortConflictError(RuntimeError):
+    """节点的本地代理端口已被占用；holder 说明占用方，供界面提示。"""
+
+    def __init__(self, port: int, holder: dict[str, Any], *, fixed: bool) -> None:
+        self.port = port
+        self.holder = holder
+        self.fixed = fixed
+        # 启动浏览器时触发的冲突会填入已创建的浏览器记录 ID。
+        self.instance_id = ""
+        label = "固定端口" if fixed else "端口"
+        super().__init__(f"{label} {port} 已被{holder.get('description') or '其他程序'}占用")
 
 
 class CoreUploadTooLarge(ValueError):
@@ -3399,6 +3415,8 @@ def public_node(node: dict[str, Any]) -> dict[str, Any]:
         "server": node.get("server"),
         "port": node.get("port"),
         "region": node.get("region"),
+        # 该节点固定使用的本地代理端口（按节点 ID 计算，跨设备一致）。
+        "fixed_port": fixed_port_for_node(str(node.get("id") or "")),
         "region_code": node_region_code(node.get("region")),
         "region_override": str(node.get("region_override") or ""),
         "favorite": node.get("favorite") is True,
@@ -4248,9 +4266,31 @@ def ensure_core_installed(core: str) -> str:
         return installed
 
 
+# 自动安装核心失败后的重试间隔（秒）：GitHub 限流或网络抖动通常是暂时的，不应要求重启程序。
+CORE_AUTO_INSTALL_RETRY_DELAYS = (30, 120, 600)
+
+
 def ensure_proxy_cores_installed() -> None:
-    for core in ("sing-box", "xray"):
-        ensure_core_installed(core)
+    """安装缺少的核心：一个核心失败不影响另一个，失败的稍后重试几次。"""
+    pending = ["sing-box", "xray"]
+    for delay in (0, *CORE_AUTO_INSTALL_RETRY_DELAYS):
+        if delay and SHUTTING_DOWN.wait(delay):
+            return
+        errors: list[str] = []
+        for core in list(pending):
+            try:
+                ensure_core_installed(core)
+                pending.remove(core)
+            except Exception as exc:
+                errors.append(f"{core}：{exc}")
+        if not pending:
+            return
+        retrying = delay != CORE_AUTO_INSTALL_RETRY_DELAYS[-1]
+        log_event(
+            f"自动安装代理核心失败（{'稍后重试' if retrying else '已停止重试，可在核心管理中手动安装'}）:{'；'.join(errors)}",
+            level="warn" if retrying else "error",
+            category="核心",
+        )
 
 
 def start_core_auto_install() -> None:
@@ -4262,15 +4302,16 @@ def start_core_auto_install() -> None:
     CORE_AUTO_INSTALL_STARTED.set()
 
     def worker() -> None:
-        try:
-            ensure_proxy_cores_installed()
-        except Exception as exc:
-            log_event(f"自动安装代理核心失败:{exc}", level="error", category="核心")
         # 指纹内核只从离线包安装；没有离线包时仍由用户在内核管理中下载。
+        # 放在核心之前：核心下载失败会等待重试，不应拖住本地离线包的安装。
         try:
             install_bundled_fingerprint_kernel()
         except Exception as exc:
             log_event(f"从离线包安装指纹内核失败:{exc}", level="error", category="浏览器")
+        try:
+            ensure_proxy_cores_installed()
+        except Exception as exc:
+            log_event(f"自动安装代理核心失败:{exc}", level="error", category="核心")
 
     threading.Thread(target=worker, name="proxy-core-auto-install", daemon=True).start()
 
@@ -7514,8 +7555,86 @@ def remembered_port_for_node(state: dict[str, Any], node_id: str) -> int | None:
     return safe_int(bridges[0].get("port"), 0) or None
 
 
+def reserve_test_port(start: int = 22080) -> int:
+    """给一次节点测速分配独占的本地端口。
+
+    next_free_port 只探测、不占位：并发测速会在核心开始监听前选到同一个端口，
+    后启动的核心绑定失败退出，探测到的却是另一个节点的监听，结果就张冠李戴。
+    """
+    with TEST_PORT_LOCK:
+        port = start
+        while True:
+            port = next_free_port(port)
+            if port not in TEST_PORT_RESERVATIONS:
+                TEST_PORT_RESERVATIONS.add(port)
+                return port
+            port += 1
+
+
+def release_test_port(port: int | None) -> None:
+    with TEST_PORT_LOCK:
+        TEST_PORT_RESERVATIONS.discard(port)
+
+
 def is_port_free(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((listen_host, port))
+        except OSError:
+            return False
+    return True
+
+
+def windows_port_may_be_shadowed(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
+    """Windows 上判断是否可能有别的程序在其他地址（尤其 0.0.0.0）上占着同一端口。
+
+    Windows 允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，is_port_free 发现不了。
+    这里对 0.0.0.0 做一次独占绑定：只要该端口在任何地址上被占用就会失败。
+    结果偏保守（只监听在其他网卡地址上的程序也会触发），需要准确结论时再查监听表。
+    """
+    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    if os.name != "nt" or exclusive is None:
+        return False
+    # listen_host 为 0.0.0.0 时同样要查：普通的通配绑定在别的程序只占着某个网卡地址时也会成功。
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return True
+    return False
+
+
+def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
+    """is_port_free 报告占用时，判断是否只是刚关闭的连接残留（没有任何程序在监听）。
+
+    POSIX 上代理停止后，旧连接的残留会让不带 SO_REUSEADDR 的绑定失败一段时间，
+    而代理监听器（Socks5LogProxy.start）带 SO_REUSEADDR，仍能立即绑定。
+    只有“本机没有程序在监听该端口”且“按监听器的方式能绑定”同时成立才返回 True。
+    Windows 上（包括 windows_port_may_be_shadowed 报告可能被占用时）改查系统监听表：
+    没有任何程序（包括本程序的其他节点）在与 listen_host 重叠的地址上监听该端口，
+    并且普通绑定能成功（排除系统保留端口），才不算占用。
+    """
+    if os.name == "nt":
+        holder_pid, _holder_name = _listening_process(port, listen_host)
+        if holder_pid != 0:
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((listen_host, port))
+            except OSError:
+                return False
+        return True
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        try:
+            # 0 表示连接成功，即确实有程序在监听；超时等不确定的结果也按占用处理。
+            if probe.connect_ex(("127.0.0.1", port)) != errno.ECONNREFUSED:
+                return False
+        except OSError:
+            return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((listen_host, port))
         except OSError:
@@ -7534,17 +7653,167 @@ def next_free_port(
             if listen_host == LOCAL_PROXY_LISTEN_HOST
             else is_port_free(port, listen_host)
         )
+        if free and windows_port_may_be_shadowed(port, listen_host):
+            free = port_only_held_by_closed_connections(port, listen_host)
         if free:
             return port
     raise RuntimeError("没有可用的本地端口")
 
 
+# 非 Docker 模式下本地代理端口的范围大小：与原先从 DEFAULT_SOCKS_PORT 起向后扫描的范围一致（21080–22079）。
+LOCAL_PROXY_PORT_RANGE_SIZE = 1000
+
+
+def proxy_port_range() -> tuple[int, int]:
+    """本地代理端口的取值范围（含两端）；Docker 模式下为已发布的端口范围。"""
+    if docker_mode():
+        return docker_proxy_port_range()
+    return DEFAULT_SOCKS_PORT, DEFAULT_SOCKS_PORT + LOCAL_PROXY_PORT_RANGE_SIZE - 1
+
+
+def fixed_port_for_node(node_id: str) -> int:
+    """按节点 ID 计算固定的本地代理端口。
+
+    节点 ID 由协议、服务器、端口和节点原始内容哈希得到，与设备无关，所以同一订阅里的同一
+    节点在任何设备上都得到同一个端口（前提是端口范围相同；Docker 模式的范围可由环境变量调整）。
+    """
+    start, end = proxy_port_range()
+    digest = hashlib.sha256(b"proxybridge-node-port\0" + str(node_id).encode("utf-8", "ignore")).digest()
+    return start + int.from_bytes(digest[:8], "big") % (end - start + 1)
+
+
+def _parse_windows_listener(
+    netstat_output: str, port: int, tasklist: Any, listen_host: str = ""
+) -> tuple[int, str]:
+    """从 netstat -ano 的输出里找出监听 port 的进程；tasklist(pid) 返回该进程的 CSV 行。
+
+    listen_host 非空时只算与该地址重叠的监听（同一地址，或任一方是 0.0.0.0）；
+    只监听在其他网卡地址上的程序不妨碍在 listen_host 上监听。
+    """
+    pid = 0
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        # 监听行形如 "TCP 0.0.0.0:21080 0.0.0.0:0 LISTENING 1234"。状态一列随系统语言翻译，
+        # 所以按“对端端口为 0”识别监听行，不匹配 LISTENING 这个词。
+        if (
+            len(parts) >= 4
+            and parts[0].upper() == "TCP"
+            and parts[1].rsplit(":", 1)[-1] == str(port)
+            and parts[2].rsplit(":", 1)[-1] == "0"
+            and (
+                not listen_host
+                or listen_host == "0.0.0.0"
+                or parts[1].rsplit(":", 1)[0] in ("0.0.0.0", listen_host)
+            )
+        ):
+            pid = safe_int(parts[-1], 0)
+            if pid > 0:
+                break
+    if pid <= 0:
+        return 0, ""
+    name = ""
+    try:
+        # 进程名可能含逗号或空格，按 CSV 规则解析而不是直接按逗号切分。
+        row = next(csv.reader((tasklist(pid) or "").strip().splitlines()), [])
+    except csv.Error:
+        row = []
+    # 没有匹配进程时 tasklist 输出一行提示文字，不是进程名。
+    if len(row) >= 2 and safe_int(row[1], 0) == pid:
+        name = row[0].strip()
+    return pid, name
+
+
+def _listening_process(port: int, listen_host: str = "") -> tuple[int, str]:
+    """查出监听该 TCP 端口的进程 (pid, 进程名)；查不到返回 (0, "")。只用系统自带命令，失败不抛错。"""
+
+    def run(command: list[str]) -> str:
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                # Windows 命令行工具按 OEM 代码页输出；解码失败的字符替换掉，不让进程名查询报错。
+                encoding="oem" if os.name == "nt" else None,
+                errors="replace",
+                timeout=3,
+                check=False,
+                **_popen_kwargs(),
+            )
+        except (OSError, LookupError, subprocess.SubprocessError):
+            return ""
+        return completed.stdout or ""
+
+    if os.name == "nt":
+        return _parse_windows_listener(
+            run(["netstat", "-ano", "-p", "TCP"]),
+            port,
+            lambda pid: run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]),
+            listen_host,
+        )
+    pid, name = 0, ""
+    for line in run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"]).splitlines():
+        if line.startswith("p") and not pid:
+            pid = safe_int(line[1:], 0)
+        elif line.startswith("c") and pid and not name:
+            name = line[1:].strip()
+    if pid:
+        return pid, name
+    # 没有 lsof 的 Linux 环境（如精简容器）退回 ss。
+    for line in run(["ss", "-H", "-ltnp", f"sport = :{port}"]).splitlines():
+        match = re.search(r'users:\(\("([^"]*)",pid=(\d+)', line)
+        if match:
+            return safe_int(match.group(2), 0), match.group(1)
+    return 0, ""
+
+
+def describe_port_holder(port: int, *, exclude_node_id: str = "") -> dict[str, Any]:
+    """说明是谁占用了本地代理端口：本程序的其他节点、智能网关，或外部进程（名称与 PID）。"""
+    with STATE_LOCK:
+        state = load_state()
+        for bridge in state.get("bridges", []):
+            if (
+                bridge.get("status") in ACTIVE_BRIDGE_STATUSES
+                and safe_int(bridge.get("port"), 0) == port
+                and str(bridge.get("node_id") or "") != exclude_node_id
+            ):
+                name = str(bridge.get("node_name") or bridge.get("node_id") or "")
+                return {
+                    "kind": "bridge",
+                    "node_id": str(bridge.get("node_id") or ""),
+                    "node_name": name,
+                    "description": f"本程序正在运行的节点「{name}」",
+                }
+    with SMART_GATEWAY_LOCK:
+        gateway = SMART_GATEWAY_TABLE.get(SMART_GATEWAY_ID)
+    if gateway is not None and gateway.is_alive() and safe_int(gateway.listen_port, 0) == port:
+        return {"kind": "gateway", "description": "本程序的智能网关"}
+    pid, name = _listening_process(port)
+    if pid == os.getpid():
+        return {"kind": "self", "pid": pid, "process": name, "description": "本程序的其他服务"}
+    if pid:
+        return {
+            "kind": "process",
+            "pid": pid,
+            "process": name,
+            "description": f"程序「{name or '未知'}」（PID {pid}）",
+        }
+    return {"kind": "unknown", "description": "其他程序（无法识别具体进程）"}
+
+
 def docker_proxy_port_range() -> tuple[int, int]:
-    start = safe_int(os.environ.get("PROXY_BRIDGE_PROXY_PORT_START"), DEFAULT_SOCKS_PORT)
-    end = safe_int(os.environ.get("PROXY_BRIDGE_PROXY_PORT_END"), DEFAULT_DOCKER_PROXY_PORT_END)
+    # PROXY_BRIDGE_PROXY_PORT_START / PROXY_BRIDGE_PROXY_PORT_END：Docker 发布给宿主机的代理端口范围，
+    # 必须与 compose.yaml 的端口映射一致；未设置时用默认值，取值须为 1-64535 的整数且起始不大于结束。
+    raw_start = str(os.environ.get("PROXY_BRIDGE_PROXY_PORT_START") or "").strip()
+    raw_end = str(os.environ.get("PROXY_BRIDGE_PROXY_PORT_END") or "").strip()
+    start = safe_int(raw_start, 0) if raw_start else DEFAULT_SOCKS_PORT
+    end = safe_int(raw_end, 0) if raw_end else DEFAULT_DOCKER_PROXY_PORT_END
     # Public ports reserve +1000 for the loopback-only core inbound.
     if not 1 <= start <= 64535 or not start <= end <= 64535:
-        raise RuntimeError("Docker 代理端口范围无效")
+        raise RuntimeError(
+            "Docker 代理端口范围无效：PROXY_BRIDGE_PROXY_PORT_START="
+            f"{raw_start or start}、PROXY_BRIDGE_PROXY_PORT_END={raw_end or end}；"
+            "两者必须是 1-64535 的整数，且起始不大于结束"
+        )
     return start, end
 
 
@@ -7717,7 +7986,10 @@ def xray_stream_settings(node: dict[str, Any]) -> dict[str, Any]:
     settings = node.get("settings") or {}
     transport = guess_transport({}, str(node.get("transport") or "")) or "tcp"
     security = str(node.get("security") or "").lower()
-    stream: dict[str, Any] = {"network": transport, "security": security or "none"}
+    if security not in {"tls", "reality"}:
+        # VMess 的加密方式（auto、aes-128-gcm 等）也存在 security 字段里，它不是传输层安全。
+        security = "tls" if truthy(settings.get("tls")) else "none"
+    stream: dict[str, Any] = {"network": transport, "security": security}
     if stream["security"] == "reality":
         reality: dict[str, Any] = {}
         server_name = settings.get("sni") or settings.get("host") or node.get("server")
@@ -7735,8 +8007,10 @@ def xray_stream_settings(node: dict[str, Any]) -> dict[str, Any]:
     elif stream["security"] == "tls":
         stream["tlsSettings"] = {
             "serverName": settings.get("sni") or settings.get("host") or node.get("server"),
-            "allowInsecure": truthy(settings.get("allow_insecure")),
         }
+        if truthy(settings.get("allow_insecure")):
+            # 新版 Xray 已移除 allowInsecure，出现该字段就拒绝启动，所以只在需要时写入。
+            stream["tlsSettings"]["allowInsecure"] = True
         if settings.get("fingerprint"):
             stream["tlsSettings"]["fingerprint"] = settings["fingerprint"]
     if transport == "ws":
@@ -7857,6 +8131,90 @@ def _popen_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+_WINDOWS_CHILD_JOB: Any = None
+_WINDOWS_CHILD_JOB_LOCK = threading.Lock()
+
+
+def _windows_child_job() -> Any:
+    """创建（只创建一次）带 KILL_ON_JOB_CLOSE 的 Job 对象，失败时返回 None。"""
+    global _WINDOWS_CHILD_JOB
+    with _WINDOWS_CHILD_JOB_LOCK:
+        if _WINDOWS_CHILD_JOB is not None:
+            return _WINDOWS_CHILD_JOB or None
+        _WINDOWS_CHILD_JOB = False
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimits),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # 9 = JobObjectExtendedLimitInformation
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+            return None
+        _WINDOWS_CHILD_JOB = (kernel32, job)
+        return _WINDOWS_CHILD_JOB
+
+
+def bind_child_to_backend_lifetime(process: Any) -> None:
+    """Windows：让核心子进程随后端一起结束。
+
+    后端被强制结束时（托盘退出用 TerminateProcess、任务管理器、Ctrl+Break）来不及清理，
+    sing-box / xray 会留在后台。Job 对象的句柄随后端进程关闭，系统会结束其中的子进程。
+    其他系统靠进程组和退出清理，这里不做任何事；失败只是退回原有行为。
+    """
+    if os.name != "nt":
+        return
+    try:
+        job = _windows_child_job()
+        handle = getattr(process, "_handle", None)
+        if job and handle:
+            kernel32, job_handle = job
+            kernel32.AssignProcessToJobObject(job_handle, int(handle))
+    except Exception:
+        pass
+
+
+def explain_core_failure(message: str) -> str:
+    """把核心输出里已知的、用户看不懂的失败原因换成可操作的中文说明。"""
+    if '"allowInsecure" has been removed' in message:
+        return "当前 Xray 版本已移除「跳过证书验证」，该节点请改用 sing-box 核心启动"
+    return message
+
+
 def terminate_process(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
@@ -7939,11 +8297,8 @@ def _prepare_bridge_start(payload: dict[str, Any]) -> dict[str, Any]:
         normalize_node_core_settings(node)
         core_attempts = core_attempt_order(node, requested_core)
         core = core_attempts[0]
-        preferred_port = requested_port or remembered_port_for_node(state, node_id)
-        if docker_mode() and preferred_port is not None:
-            start, end = docker_proxy_port_range()
-            if not start <= preferred_port <= end:
-                preferred_port = None
+        # 没有指定端口时使用按节点 ID 算出的固定端口，不再沿用上次碰巧分配到的端口。
+        preferred_port = requested_port or fixed_port_for_node(node_id)
         listen_host = proxy_listen_host(state)
         lan_security = normalize_lan_security((state.get("settings") or {}).get("lan_security"))
     return {
@@ -7953,6 +8308,8 @@ def _prepare_bridge_start(payload: dict[str, Any]) -> dict[str, Any]:
         "requested_port": requested_port,
         # 自动切换必须复用原端口；普通启动仍允许寻找相邻空闲端口。
         "require_exact_port": payload.get("_require_exact_port") is True,
+        # 端口被占用时是否改用相邻的空闲端口：仅在用户确认，或启动时自动恢复（无人值守）时允许。
+        "allow_port_fallback": payload.get("allow_port_fallback") is True or preserve_traffic,
         "core": core,
         "core_attempts": core_attempts,
         "preferred_port": preferred_port,
@@ -7978,16 +8335,36 @@ def _retarget_core_command(command: list[str], core: str, config_path: Path) -> 
 
 def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dict[str, Any], list[str]]:
     listen_host = str(plan.get("listen_host") or LOCAL_PROXY_LISTEN_HOST)
-    if docker_mode():
-        local_port = next_free_public_proxy_port(plan.get("preferred_port"), listen_host)
+    preferred_port = safe_int(plan.get("preferred_port"), 0) or fixed_port_for_node(str(plan["node_id"]))
+    port_free = (
+        is_port_free(preferred_port, listen_host)
+        if listen_host != LOCAL_PROXY_LISTEN_HOST
+        else is_port_free(preferred_port)
+    )
+    if port_free and windows_port_may_be_shadowed(preferred_port, listen_host):
+        port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
+    elif not port_free and not plan.get("require_exact_port"):
+        # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
+        port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
+    if port_free:
+        local_port = preferred_port
+    elif plan.get("require_exact_port"):
+        raise ValueError("原代理端口已被占用，取消自动切换")
+    elif not plan.get("allow_port_fallback"):
+        # 固定端口不自动换号：说明占用方，由用户决定停掉占用方还是这一次改用临时端口。
+        raise PortConflictError(
+            preferred_port,
+            describe_port_holder(preferred_port, exclude_node_id=str(plan["node_id"])),
+            fixed=plan.get("requested_port") is None,
+        )
+    elif docker_mode():
+        local_port = next_free_public_proxy_port(preferred_port, listen_host)
     else:
         local_port = (
-            next_free_port(plan.get("preferred_port"), listen_host)
+            next_free_port(preferred_port, listen_host)
             if listen_host != LOCAL_PROXY_LISTEN_HOST
-            else next_free_port(plan.get("preferred_port"))
+            else next_free_port(preferred_port)
         )
-    if plan.get("require_exact_port") and local_port != plan.get("requested_port"):
-        raise ValueError("原代理端口已被占用，取消自动切换")
     core_port = next_free_port(max(local_port + 1000, 23080))
     bridge_id = stable_id(str(plan["node_id"]), str(local_port), str(plan["core"]))
     config = generate_config(str(plan["core"]), dict(plan["node"]), core_port)
@@ -8032,6 +8409,7 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             bufsize=0,
             **_popen_kwargs(),
         )
+        bind_child_to_backend_lifetime(process)
     except OSError as exc:
         raise CoreStartError(f"{core} 进程启动失败: {exc}") from exc
     log_stream = getattr(process, "stdout", None)
@@ -8056,7 +8434,7 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             log_pump.start()
         core_started = wait_for_port(core_port, timeout=2.5)
         if process.poll() is not None:
-            error = read_tail(log_path)
+            error = explain_core_failure(read_tail(log_path))
             raise CoreStartError(error or f"{core} 启动失败")
         if not core_started:
             raise CoreStartError("核心内部端口启动超时")
@@ -8114,6 +8492,11 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             bridge["protocol"] = current_node.get("protocol")
             bridge["region"] = current_node.get("region")
             state["bridges"] = [b for b in state["bridges"] if b.get("id") != bridge_id]
+            for other in state["bridges"]:
+                # 同一节点恢复失败后留下的旧记录仍标着「需要恢复」；节点已在别的端口启动，
+                # 旧记录不能再参与恢复，否则用户停掉新代理后，重启程序又会把它开起来。
+                if other.get("node_id") == node_id and other.get("status") not in ACTIVE_BRIDGE_STATUSES:
+                    other["enabled"] = False
             state["bridges"].append(bridge)
             save_state(state)
         return bridge
@@ -8354,7 +8737,14 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
     operation_registered = False
     try:
         if not bridge:
-            bridge = start_bridge({"node_id": node_id, "core": "auto"})
+            try:
+                bridge = start_bridge(
+                    {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+                )
+            except PortConflictError as exc:
+                # 记录此时已创建；带回记录 ID，界面确认改用临时端口后重试同一条记录，不再新建。
+                exc.instance_id = instance_id
+                raise
         local_port = safe_int(bridge.get("port"), 0)
         if local_port <= 0:
             raise RuntimeError("当前节点没有可用的本地代理端口")
@@ -8606,7 +8996,15 @@ def _launch_browser(payload: dict[str, Any]) -> dict[str, Any]:
         mark_sync_local_change()
 
     if not bridge:
-        bridge = start_bridge({"node_id": node_id, "core": "auto"})
+        # 启动浏览器时顺带启动节点：固定端口被占用同样报冲突，界面确认后带 allow_port_fallback 重试。
+        try:
+            bridge = start_bridge(
+                {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+            )
+        except PortConflictError as exc:
+            # 记录此时已创建；带回记录 ID，界面确认改用临时端口后重试同一条记录，不再新建。
+            exc.instance_id = str(instance["id"])
+            raise
 
     # 出口查询是网络请求，必须在关机屏障之外完成；失败时回退到节点地区表。
     exit_locale = browser_launch_exit_locale(
@@ -10796,6 +11194,9 @@ def persist_stopped_bridges(
             }
             if disable:
                 updates["enabled"] = False
+            elif bridge.get("status") == "starting" and not bridge.get("pid"):
+                # 程序启动后等待恢复的代理：本次运行里还没启动过，不是意外退出，稍后由恢复流程启动。
+                pass
             elif not SHUTTING_DOWN.is_set():
                 updates["health"] = {"status": "error", "checked_at": stopped_at,
                                      "error": "代理核心或监听器意外退出"}
@@ -10914,6 +11315,8 @@ def last_session_payload(state: dict[str, Any]) -> dict[str, Any]:
                 **item,
                 # 旧记录没有逐个节点的时间，退回整组记录的更新时间。
                 "started_at": item["started_at"] or session["updated_at"],
+                # 显示节点的固定端口：重新开启时用的就是它。
+                "port": fixed_port_for_node(item["node_id"]),
                 "node_name": str(node.get("name") or item["node_name"]) if node else item["node_name"],
                 "region": str(node.get("region") or "") if node else "",
                 "region_code": node_region_code(node.get("region")) if node else "",
@@ -10925,10 +11328,11 @@ def last_session_payload(state: dict[str, Any]) -> dict[str, Any]:
     return {"updated_at": session["updated_at"], "items": items}
 
 
-def start_last_session(node_ids: Any = None) -> dict[str, Any]:
+def start_last_session(node_ids: Any = None, allow_port_fallback: bool = False) -> dict[str, Any]:
     """一键开启上次开启的节点：已在运行的跳过，已被删除的节点忽略，单个失败不影响其余节点。
 
     node_ids 为非空列表时只开启记录中的这些节点（界面上单独开启某一个）。
+    allow_port_fallback 为 True 时，固定端口被占用的节点这一次改用临时端口（界面确认后重试时使用）。
     """
     with STATE_LOCK:
         pending = last_session_payload(load_state())["items"]
@@ -10938,47 +11342,37 @@ def start_last_session(node_ids: Any = None) -> dict[str, Any]:
     if not pending:
         raise ValueError("还没有开启过节点的记录")
     started: list[dict[str, Any]] = []
-    failed: list[dict[str, str]] = []
+    failed: list[dict[str, Any]] = []
     skipped = missing = 0
 
-    def attempt(item: dict[str, Any], *, keep_port: bool) -> BaseException | None:
-        payload: dict[str, Any] = {"node_id": item["node_id"], "core": item["core"]}
-        if keep_port and item["port"]:
-            payload["port"] = item["port"]
-        try:
-            bridge = start_bridge(payload)
-        except Exception as exc:
-            return exc
-        started.append(bridge)
-        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
-        return None
-
-    def fail(item: dict[str, Any], error: BaseException) -> None:
-        failed.append({"node_id": item["node_id"], "node_name": item["node_name"], "error": str(error)[:300]})
-        log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{error}", level="error", category="代理")
-
-    # 第一轮都沿用上次的端口，方便已按该端口配置的客户端。原端口不可用的节点留到第二轮
-    # 再自动分配端口：此时其余节点已占住各自的原端口，自动分配不会抢到别的节点上次用的端口。
-    retry: list[dict[str, Any]] = []
+    # 每个节点都用自己的固定端口启动；端口被占用时默认不自动换号，把占用方写进失败原因，
+    # 并标出 port_conflict，界面据此询问是否这一次改用临时端口。
     for item in pending:
         if not item["exists"]:
             missing += 1
-        elif item["running"]:
+            continue
+        if item["running"]:
             skipped += 1
-        else:
-            error = attempt(item, keep_port=True)
-            if error is None:
-                continue
-            if item["port"] and not SHUTTING_DOWN.is_set():
-                retry.append(item)
-            else:
-                fail(item, error)
-    for item in retry:
-        error = attempt(item, keep_port=False)
-        if error is not None:
-            fail(item, error)
+            continue
+        try:
+            bridge = start_bridge(
+                {"node_id": item["node_id"], "core": item["core"], "allow_port_fallback": allow_port_fallback}
+            )
+        except Exception as exc:
+            failure: dict[str, Any] = {
+                "node_id": item["node_id"],
+                "node_name": item["node_name"],
+                "error": str(exc)[:300],
+            }
+            if isinstance(exc, PortConflictError):
+                failure.update({"code": "port_conflict", "port": exc.port})
+            failed.append(failure)
+            log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{exc}", level="error", category="代理")
+            continue
+        started.append(bridge)
+        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
     if started:
-        # 只刷新这些节点的「上次运行」时间；分组本身和记住的原端口不变。
+        # 只刷新这些节点的「上次运行」时间；分组本身不变。
         started_node_ids = {str(bridge.get("node_id") or "") for bridge in started}
         with STATE_LOCK:
             state = load_state()
@@ -11005,12 +11399,21 @@ def restore_enabled_bridges() -> None:
         if candidates:
             save_state(state)
 
+    published_range = docker_proxy_port_range() if docker_mode() else None
+
+    def saved_port_usable(bridge: dict[str, Any]) -> bool:
+        port = safe_int(bridge.get("port"), 0)
+        return published_range is None or published_range[0] <= port <= published_range[1]
+
+    # 发布的端口范围改过后，旧端口可能已不在范围内：这些代理改用新范围里的固定端口，而不是恢复失败。
+    # 它们排在最后恢复，避免抢走其他代理仍然有效的原端口（否则客户端连原端口会到错的节点）。
+    candidates.sort(key=lambda bridge: not saved_port_usable(bridge))
     for previous in candidates:
         node_id = str(previous.get("node_id") or "")
         if not node_id:
             continue
         previous_id = str(previous.get("id") or "")
-        requested_port = safe_int(previous.get("port"), 0) or None
+        requested_port = (safe_int(previous.get("port"), 0) or None) if saved_port_usable(previous) else None
         requested_core = str(previous.get("core") or "auto")
         try:
             restored = start_bridge(
@@ -12869,39 +13272,44 @@ def test_node(
                 desired_core = node.get("preferred_core") if requested_core == "auto" else requested_core
             if desired_core != core:
                 continue
-            local_port = next_free_port(22080)
-            test_id = stable_id("test", node_id, str(time.time_ns()), str(local_port))
-            config = generate_config(core, node, local_port)
-            config_path = RUNTIME_ROOT / f"{test_id}.json"
-            log_path = RUNTIME_ROOT / f"{test_id}.log"
-            _write_private_atomic(
-                config_path,
-                json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"),
-                temp_path=config_path.with_suffix(config_path.suffix + ".tmp"),
-            )
-            command = _retarget_core_command(prepared_command, core, config_path)
-            rotate_runtime_log(log_path)
-            log_file = log_path.open("ab")
+            local_port = reserve_test_port()
             try:
-                if hasattr(os, "fchmod"):
-                    try:
-                        os.fchmod(log_file.fileno(), 0o600)
-                    except OSError:
-                        pass
-                # 与本地核心上传共用安装锁：上传事务完成前不启动测速进程；一旦
-                # 进程登记完成，上传侧会检测 TEST_PROCESS_TABLE 并要求等待测速结束。
-                with CORE_INSTALL_LOCK:
-                    process = subprocess.Popen(
-                        command,
-                        cwd=str(APP_ROOT),
-                        stdout=log_file,
-                        stderr=subprocess.STDOUT,
-                        **_popen_kwargs(),
-                    )
-                    with PROCESS_LOCK:
-                        TEST_PROCESS_TABLE[test_id] = process
-            finally:
-                log_file.close()
+                test_id = stable_id("test", node_id, str(time.time_ns()), str(local_port))
+                config = generate_config(core, node, local_port)
+                config_path = RUNTIME_ROOT / f"{test_id}.json"
+                log_path = RUNTIME_ROOT / f"{test_id}.log"
+                _write_private_atomic(
+                    config_path,
+                    json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"),
+                    temp_path=config_path.with_suffix(config_path.suffix + ".tmp"),
+                )
+                command = _retarget_core_command(prepared_command, core, config_path)
+                rotate_runtime_log(log_path)
+                log_file = log_path.open("ab")
+                try:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            os.fchmod(log_file.fileno(), 0o600)
+                        except OSError:
+                            pass
+                    # 与本地核心上传共用安装锁：上传事务完成前不启动测速进程；一旦
+                    # 进程登记完成，上传侧会检测 TEST_PROCESS_TABLE 并要求等待测速结束。
+                    with CORE_INSTALL_LOCK:
+                        process = subprocess.Popen(
+                            command,
+                            cwd=str(APP_ROOT),
+                            stdout=log_file,
+                            stderr=subprocess.STDOUT,
+                            **_popen_kwargs(),
+                        )
+                        bind_child_to_backend_lifetime(process)
+                        with PROCESS_LOCK:
+                            TEST_PROCESS_TABLE[test_id] = process
+                finally:
+                    log_file.close()
+            except BaseException:
+                release_test_port(local_port)
+                raise
             break
 
     try:
@@ -12915,8 +13323,11 @@ def test_node(
                 break
         if not port_ready:
             if process.poll() is not None:
-                raise RuntimeError(read_tail(log_path) or f"{core} 启动失败")
+                raise RuntimeError(explain_core_failure(read_tail(log_path)) or f"{core} 启动失败")
             raise RuntimeError("本地 SOCKS5 测试端口启动超时")
+        if process.poll() is not None:
+            # 端口有响应但本次的核心已退出：响应来自别的程序，不能当作本节点的结果。
+            raise RuntimeError(explain_core_failure(read_tail(log_path)) or f"{core} 启动失败")
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("测速已取消")
         target_url = str(payload.get("target_url") or "").strip()
@@ -12954,16 +13365,19 @@ def test_node(
             "tested_at": now_ts(),
         }
     finally:
-        if process is not None:
-            with SHUTDOWN_LOCK:
-                if not SHUTTING_DOWN.is_set():
-                    with PROCESS_LOCK:
-                        owned = TEST_PROCESS_TABLE.get(test_id) is process
-                    if owned:
-                        terminate_process(process)
+        try:
+            if process is not None:
+                with SHUTDOWN_LOCK:
+                    if not SHUTTING_DOWN.is_set():
                         with PROCESS_LOCK:
-                            if TEST_PROCESS_TABLE.get(test_id) is process:
-                                TEST_PROCESS_TABLE.pop(test_id, None)
+                            owned = TEST_PROCESS_TABLE.get(test_id) is process
+                        if owned:
+                            terminate_process(process)
+                            with PROCESS_LOCK:
+                                if TEST_PROCESS_TABLE.get(test_id) is process:
+                                    TEST_PROCESS_TABLE.pop(test_id, None)
+        finally:
+            release_test_port(local_port)
 
     with SHUTDOWN_LOCK:
         if SHUTTING_DOWN.is_set():
@@ -13792,6 +14206,13 @@ def error_response(handler: BaseHTTPRequestHandler, exc: Exception, status: int 
     safe_path = _redact_pool_token_in_log_arg(handler.path)
     safe_message = webdav_sync.redact_sensitive_text(exc)
     log_event(f"{handler.command} {safe_path} 失败:{safe_message}", level="error", category="接口")
+    if isinstance(exc, PortConflictError):
+        # 端口冲突带上结构化信息，界面据此说明占用方并询问是否改用临时端口。
+        conflict = {"error": safe_message, "code": "port_conflict", "port": exc.port, "fixed": exc.fixed, "holder": exc.holder}
+        if exc.instance_id:
+            conflict["instance_id"] = exc.instance_id
+        json_response(handler, conflict, 409)
+        return
     json_response(handler, {"error": safe_message}, status)
 
 
@@ -14357,7 +14778,13 @@ class AppHandler(BaseHTTPRequestHandler):
                 log_event(f"启动本地代理:{result.get('node_name', '')} → {result.get('socks_url', '')}", category="代理")
                 json_response(self, result)
             elif self.path == "/api/bridges/start-last":
-                json_response(self, start_last_session(payload.get("node_ids")))
+                json_response(
+                    self,
+                    start_last_session(
+                        payload.get("node_ids"),
+                        allow_port_fallback=payload.get("allow_port_fallback") is True,
+                    ),
+                )
             elif self.path == "/api/bridges/stop":
                 result = stop_bridge(str(payload.get("id") or ""))
                 # 批量停止全部代理时前端会带上 keep_last_session，整组记录保持不变。
@@ -14557,7 +14984,14 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 error_response(self, ValueError("未知 API"), 404)
         except (urllib.error.URLError, TimeoutError) as exc:
-            error_response(self, RuntimeError(f"订阅拉取失败：{exc}"), 502)
+            # 这里汇总各接口的联网失败，按接口说明是哪一步失败，避免把检查更新说成订阅拉取。
+            if self.path.startswith("/api/subscriptions"):
+                action = "订阅拉取失败"
+            elif self.path.startswith("/api/update"):
+                action = "检查更新失败"
+            else:
+                action = "联网请求失败"
+            error_response(self, RuntimeError(f"{action}：{exc}"), 502)
         except Exception as exc:
             error_response(self, exc, 400)
 
@@ -14944,11 +15378,20 @@ def main(argv: list[str] | None = None) -> None:
     elif os.environ.get("PROXY_BRIDGE_WORKDIR"):
         configure_work_root(os.environ["PROXY_BRIDGE_WORKDIR"])
 
+    if docker_mode():
+        # 端口范围配错时立即退出并说明原因；否则容器显示健康，控制台却只有 500 和空列表。
+        try:
+            docker_proxy_port_range()
+        except RuntimeError as exc:
+            raise SystemExit(f"{exc}。请修正环境变量和 compose.yaml 的端口映射后重新创建容器。")
     ensure_dirs()
     atexit.register(shutdown)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, handle_shutdown_signal)
     signal.signal(signal.SIGINT, handle_shutdown_signal)
+    if hasattr(signal, "SIGBREAK"):
+        # Windows 的 Ctrl+Break 默认直接结束进程，不做任何清理。
+        signal.signal(signal.SIGBREAK, handle_shutdown_signal)
     port = safe_int(args.port if args.port is not None else os.environ.get("PROXY_BRIDGE_PORT"), DEFAULT_SERVER_PORT)
     if port <= 0 or port > 65535:
         raise SystemExit(f"无效端口: {port}")

@@ -1391,7 +1391,174 @@ class ParserTests(unittest.TestCase):
             app.LOG_PROXY_TABLE.clear()
             app.LOG_PROXY_TABLE.update(old_log_proxy_table)
 
-    def test_start_bridge_reuses_last_node_port_after_stop(self):
+    def test_port_conflict_response_carries_browser_record_id(self):
+        handler = mock.Mock(path="/api/browser/launch", command="POST")
+        exc = app.PortConflictError(21338, {"kind": "process", "description": "程序「nginx」（PID 1）"}, fixed=True)
+        with mock.patch.object(app, "json_response") as respond, mock.patch.object(app, "log_event"):
+            app.error_response(handler, exc)
+            self.assertNotIn("instance_id", respond.call_args.args[1])
+            # 启动浏览器时已创建记录：带回记录 ID，界面重试时沿用，不再新建一条。
+            exc.instance_id = "browser-1"
+            app.error_response(handler, exc)
+        payload, status = respond.call_args.args[1:]
+        self.assertEqual((payload["code"], payload["instance_id"], status), ("port_conflict", "browser-1", 409))
+
+    def test_windows_listener_lookup_parses_netstat_and_tasklist(self):
+        netstat = (
+            "  Proto  Local Address          Foreign Address        State           PID\n"
+            "  TCP    127.0.0.1:21338        127.0.0.1:50000        ESTABLISHED     99\n"
+            "  TCP    0.0.0.0:21338          0.0.0.0:0              ABHÖREN         8332\n"
+            "  TCP    [::]:21339             [::]:0                 LISTENING       7\n"
+        )
+        rows = {
+            8332: '"a,b listener.exe","8332","Console","1","10,240 K"\n',
+            7: "INFO: No tasks are running which match the specified criteria.\n",
+        }
+        # 状态列被翻译、进程名带逗号和空格时仍能识别；已建立的连接不算监听。
+        self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get), (8332, "a,b listener.exe"))
+        # 进程已退出：只有 PID，没有名称。
+        self.assertEqual(app._parse_windows_listener(netstat, 21339, rows.get), (7, ""))
+        self.assertEqual(app._parse_windows_listener(netstat, 21340, rows.get), (0, ""))
+        # 只监听在其他网卡地址上的程序不妨碍回环地址；0.0.0.0 与任何地址都重叠。
+        lan = "  TCP    192.168.1.5:21341      0.0.0.0:0              LISTENING       8332\n"
+        self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get, "127.0.0.1"), (0, ""))
+        self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get, "0.0.0.0")[0], 8332)
+        self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
+        self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
+
+    def test_xray_stream_settings_ignore_vmess_cipher_and_omit_removed_tls_flag(self):
+        vmess = {"protocol": "vmess", "server": "a.example", "security": "auto", "settings": {"security": "auto"}}
+        self.assertEqual(app.xray_stream_settings(vmess)["security"], "none")
+        vmess_tls = {**vmess, "settings": {"security": "auto", "tls": True, "sni": "a.example"}}
+        stream = app.xray_stream_settings(vmess_tls)
+        self.assertEqual(stream["security"], "tls")
+        # 新版 Xray 见到 allowInsecure 字段就拒绝启动：不需要时不写。
+        self.assertNotIn("allowInsecure", stream["tlsSettings"])
+        insecure = {"protocol": "trojan", "server": "a.example", "security": "tls", "settings": {"allow_insecure": True}}
+        self.assertIs(app.xray_stream_settings(insecure)["tlsSettings"]["allowInsecure"], True)
+        self.assertIn("sing-box", app.explain_core_failure('The feature "allowInsecure" has been removed and migrated'))
+        self.assertEqual(app.explain_core_failure("other"), "other")
+
+    def test_core_auto_install_retries_each_core_independently(self):
+        attempts: list[str] = []
+
+        def install(core):
+            attempts.append(core)
+            if core == "sing-box" and attempts.count("sing-box") == 1:
+                raise RuntimeError("HTTP Error 403: rate limit exceeded")
+            return core
+
+        with mock.patch.object(app, "ensure_core_installed", side_effect=install), \
+                mock.patch.object(app.SHUTTING_DOWN, "wait", return_value=False) as wait, \
+                mock.patch.object(app, "log_event") as log_event:
+            app.ensure_proxy_cores_installed()
+        # sing-box 失败不妨碍 xray 安装；之后只重试失败的那个。
+        self.assertEqual(attempts, ["sing-box", "xray", "sing-box"])
+        wait.assert_called_once_with(app.CORE_AUTO_INSTALL_RETRY_DELAYS[0])
+        self.assertIn("稍后重试", log_event.call_args.args[0])
+
+    def test_bridge_waiting_for_restore_is_not_logged_as_unexpected_exit(self):
+        state = app.empty_state()
+        state["bridges"] = [
+            {"id": "pending", "node_id": "a", "node_name": "A", "status": "starting", "pid": None, "enabled": True},
+            {"id": "crashed", "node_id": "b", "node_name": "B", "status": "running", "pid": 123, "enabled": True},
+        ]
+        zero = {"upload_bytes": 0, "download_bytes": 0}
+        with mock.patch.object(app, "load_state", return_value=state), \
+                mock.patch.object(app, "save_state"), \
+                mock.patch.object(app, "live_bridge_traffic_snapshot", return_value=None), \
+                mock.patch.object(app, "log_event") as log_event:
+            app.persist_stopped_bridges({"pending": zero, "crashed": zero}, disable=False)
+        self.assertEqual([call.args[0] for call in log_event.call_args_list], ["运行中代理「B」意外退出"])
+        self.assertNotIn("health", state["bridges"][0])
+
+    def test_concurrent_node_tests_get_distinct_local_ports(self):
+        # 端口探测不占位：核心开始监听之前，并发的测速不能拿到同一个端口。
+        with mock.patch.object(app, "next_free_port", side_effect=lambda start: start):
+            first = app.reserve_test_port()
+            second = app.reserve_test_port()
+            try:
+                self.assertEqual((first, second), (22080, 22081))
+                app.release_test_port(first)
+                self.assertEqual(app.reserve_test_port(), 22080)
+            finally:
+                app.release_test_port(first)
+                app.release_test_port(second)
+        self.assertEqual(app.TEST_PORT_RESERVATIONS, set())
+
+    def test_core_children_are_bound_to_backend_lifetime_on_windows_only(self):
+        process = mock.Mock(_handle=1234)
+        kernel32 = mock.Mock()
+        with mock.patch.object(app, "_windows_child_job", return_value=(kernel32, 77)) as job:
+            app.bind_child_to_backend_lifetime(process)
+            if os.name != "nt":
+                job.assert_not_called()
+            with mock.patch.object(app.os, "name", "nt"):
+                app.bind_child_to_backend_lifetime(process)
+                kernel32.AssignProcessToJobObject.assert_called_with(77, 1234)
+                # 测试替身没有句柄、或 Job 创建失败时退回原有行为，不报错。
+                kernel32.reset_mock()
+                app.bind_child_to_backend_lifetime(object())
+                job.return_value = None
+                app.bind_child_to_backend_lifetime(process)
+                kernel32.AssignProcessToJobObject.assert_not_called()
+
+    def test_windows_port_checks_detect_wildcard_listeners_and_ignore_residue(self):
+        context_socket = mock.MagicMock()
+        bound_socket = context_socket.__enter__.return_value
+        with (
+            mock.patch.object(app.os, "name", "nt"),
+            mock.patch.object(app.socket, "SO_EXCLUSIVEADDRUSE", 0xFFFFFFFB, create=True),
+            mock.patch.object(app.socket, "socket", return_value=context_socket),
+        ):
+            # Windows 上对 0.0.0.0 做独占绑定，才能发现监听在 0.0.0.0 上的其他程序。
+            self.assertFalse(app.windows_port_may_be_shadowed(21500))
+            bound_socket.setsockopt.assert_called_once_with(app.socket.SOL_SOCKET, 0xFFFFFFFB, 1)
+            bound_socket.bind.assert_called_once_with(("0.0.0.0", 21500))
+            bound_socket.bind.side_effect = OSError("in use")
+            self.assertTrue(app.windows_port_may_be_shadowed(21500))
+            self.assertTrue(app.windows_port_may_be_shadowed(21500, "0.0.0.0"))
+            # 连续两个端口被 0.0.0.0 上的程序占用：临时端口要跳过它们。
+            with (
+                mock.patch.object(app, "is_port_free", return_value=True),
+                mock.patch.object(app, "windows_port_may_be_shadowed", side_effect=[True, True, False]),
+                mock.patch.object(app, "_listening_process", return_value=(4321, "x.exe")),
+            ):
+                self.assertEqual(app.next_free_port(21500), 21502)
+            bound_socket.bind.side_effect = None
+            # 查监听表：有程序在监听（含本程序的其他节点）就是占用，没有监听者才不算。
+            for holder, expected in ((4321, False), (os.getpid(), False), (0, True)):
+                with mock.patch.object(app, "_listening_process", return_value=(holder, "x.exe")) as lookup:
+                    self.assertEqual(app.port_only_held_by_closed_connections(21500, "127.0.0.1"), expected)
+                lookup.assert_called_once_with(21500, "127.0.0.1")
+            # 没有监听者但普通绑定也失败（如系统保留端口）：仍算占用。
+            bound_socket.bind.side_effect = OSError("reserved")
+            with mock.patch.object(app, "_listening_process", return_value=(0, "")):
+                self.assertFalse(app.port_only_held_by_closed_connections(21500, "127.0.0.1"))
+
+    def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
+        if os.name == "nt":
+            self.skipTest("Windows 上改查系统监听表，见上一个用例")
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", port))
+        accepted, _ = server.accept()
+        try:
+            # 有程序在监听：是真实占用。
+            self.assertFalse(app.port_only_held_by_closed_connections(port))
+            accepted.close()
+            server.close()
+            # 监听已关闭，只剩旧连接残留：代理监听器可以立即复用。
+            self.assertTrue(app.port_only_held_by_closed_connections(port))
+        finally:
+            client.close()
+            server.close()
+
+    @mock.patch.object(app, "port_only_held_by_closed_connections", return_value=False)
+    def test_start_bridge_uses_fixed_node_port_and_reports_conflicts(self, residue_check):
         old_work_root = app.WORK_ROOT
         old_runtime_root = app.RUNTIME_ROOT
         old_state_path = app.STATE_PATH
@@ -1486,13 +1653,50 @@ class ParserTests(unittest.TestCase):
                 app.wait_for_port = lambda port, timeout=2.0: True
                 app.subprocess.Popen = FakePopen
                 app.Socks5LogProxy = FakeProxy
-                app.is_port_free = lambda port: True
+                # 固定端口只由节点 ID 决定：落在端口范围内，且不受上次碰巧用过的端口影响。
+                fixed_port = app.fixed_port_for_node(node_id)
+                self.assertEqual(fixed_port, app.fixed_port_for_node(node_id))
+                self.assertTrue(app.DEFAULT_SOCKS_PORT <= fixed_port < app.DEFAULT_SOCKS_PORT + 1000)
+                self.assertNotEqual(fixed_port, remembered_port)
+                self.assertNotEqual(fixed_port, app.fixed_port_for_node("another-node"))
 
+                # 固定端口被占用：不自动换号，报出占用方。
+                app.is_port_free = lambda port: port != fixed_port
+                holder = {"kind": "process", "pid": 4321, "process": "nginx", "description": "程序「nginx」（PID 4321）"}
+                with mock.patch.object(app, "describe_port_holder", return_value=holder) as describe:
+                    with self.assertRaises(app.PortConflictError) as raised:
+                        app.start_bridge({"node_id": node_id, "core": "auto"})
+                describe.assert_called_once_with(fixed_port, exclude_node_id=node_id)
+                self.assertEqual((raised.exception.port, raised.exception.fixed), (fixed_port, True))
+                self.assertEqual(str(raised.exception), f"固定端口 {fixed_port} 已被程序「nginx」（PID 4321）占用")
+                self.assertEqual(app.load_state()["bridges"][0]["id"], "old-bridge")
+
+                # 用户确认后，这一次改用相邻的空闲端口。
+                bridge = app.start_bridge({"node_id": node_id, "core": "auto", "allow_port_fallback": True})
+                self.assertEqual(bridge["port"], fixed_port + 1)
+                with mock.patch.object(app, "terminate_process"):
+                    app.stop_bridge(bridge["id"])
+
+                # 只是刚关闭的连接残留（没有程序在监听）：不算冲突，仍用固定端口。
+                residue_check.return_value = True
+                bridge = app.start_bridge({"node_id": node_id, "core": "auto"})
+                self.assertEqual(bridge["port"], fixed_port)
+                with mock.patch.object(app, "terminate_process"):
+                    app.stop_bridge(bridge["id"])
+                residue_check.return_value = False
+
+                # 端口空闲时使用固定端口。
+                app.is_port_free = lambda port: True
                 bridge = app.start_bridge({"node_id": node_id, "core": "auto"})
 
-                self.assertEqual(bridge["port"], remembered_port)
-                self.assertEqual(bridge["socks_url"], f"socks5://127.0.0.1:{remembered_port}")
-                self.assertEqual(bridge["http_url"], f"http://127.0.0.1:{remembered_port}")
+                self.assertEqual(bridge["port"], fixed_port)
+                self.assertEqual(bridge["socks_url"], f"socks5://127.0.0.1:{fixed_port}")
+                self.assertEqual(bridge["http_url"], f"http://127.0.0.1:{fixed_port}")
+
+                # 占用方是本程序的另一个节点时，说明是哪个节点。
+                described = app.describe_port_holder(fixed_port, exclude_node_id="another-node")
+                self.assertEqual((described["kind"], described["node_name"]), ("bridge", "Port Memory"))
+                self.assertEqual(described["description"], "本程序正在运行的节点「Port Memory」")
         finally:
             app.WORK_ROOT = old_work_root
             app.RUNTIME_ROOT = old_runtime_root

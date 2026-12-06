@@ -400,8 +400,11 @@ final class BridgeAPI {
         }
     }
 
-    func startBridge(nodeId: String, completion: @escaping (Result<Bridge, Error>) -> Void) {
-        request(path: "/api/bridges/start", method: "POST", body: ["node_id": nodeId, "core": "auto"], completion: completion)
+    // allowPortFallback：节点的固定端口被占用时，是否改用相邻的空闲端口（仅在用户确认后传 true）。
+    func startBridge(nodeId: String, allowPortFallback: Bool = false, completion: @escaping (Result<Bridge, Error>) -> Void) {
+        var body: [String: Any] = ["node_id": nodeId, "core": "auto"]
+        if allowPortFallback { body["allow_port_fallback"] = true }
+        request(path: "/api/bridges/start", method: "POST", body: body, completion: completion)
     }
 
     func testNode(nodeId: String, completion: @escaping (Result<NodeTestResult, Error>) -> Void) {
@@ -2204,8 +2207,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func startNode(_ sender: NSMenuItem) {
         guard let nodeId = sender.representedObject as? String else { return }
+        startNode(nodeId: nodeId, sender: sender, allowPortFallback: false)
+    }
+
+    private func startNode(nodeId: String, sender: NSMenuItem, allowPortFallback: Bool) {
         sender.isEnabled = false
-        api.startBridge(nodeId: nodeId) { [weak self] result in
+        api.startBridge(nodeId: nodeId, allowPortFallback: allowPortFallback) { [weak self] result in
             DispatchQueue.main.async {
                 sender.isEnabled = true
                 switch result {
@@ -2214,10 +2221,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.showNotification("SOCKS5 已复制", detail: bridge.socksURL)
                     self?.refreshNow()
                 case .failure(let error):
-                    self?.showError(error.localizedDescription)
+                    // 后端用 HTTP 409 表示节点的固定端口被占用，错误信息里已说明占用方。
+                    if (error as NSError).code == 409, !allowPortFallback,
+                       self?.confirmTemporaryPort(error.localizedDescription) == true {
+                        self?.startNode(nodeId: nodeId, sender: sender, allowPortFallback: true)
+                    } else if (error as NSError).code != 409 || allowPortFallback {
+                        self?.showError(error.localizedDescription)
+                    }
                 }
             }
         }
+    }
+
+    /// 固定端口被占用时询问是否只在这一次改用临时端口；返回 true 表示用户选择改用。
+    private func confirmTemporaryPort(_ message: String) -> Bool {
+        guard !terminationRequested() else { return false }
+        let alert = NSAlert()
+        alert.messageText = "端口被占用"
+        alert.informativeText = "\(message)。\n可以先释放该端口再启动；也可以只在这一次改用相邻的空闲端口，下次启动仍会优先使用固定端口。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "这次改用临时端口")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     @objc private func stopBridge(_ sender: NSMenuItem) {
