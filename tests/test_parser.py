@@ -1426,34 +1426,26 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(app._parse_windows_listener(lan, 21341, rows.get)[0], 8332)
         self.assertEqual(app._parse_windows_listener(netstat, 21338, rows.get, "127.0.0.1")[0], 8332)
 
-    def test_windows_wildcard_listener_conflict_falls_back_to_next_port(self):
-        plan = {"node_id": "n1", "preferred_port": 21500, "core": "sing-box", "node": {}, "allow_port_fallback": True}
-        seen = []
-
-        class Stop(Exception):
-            pass
-
-        def record(start, *_args):
-            seen.append(start)
-            raise Stop
-
-        # Windows 上绑定探测发现不了 0.0.0.0 的占用：改用临时端口时不能再选回被占用的端口。
+    def test_windows_port_checks_detect_wildcard_listeners_and_ignore_residue(self):
+        context_socket = mock.MagicMock()
+        bound_socket = context_socket.__enter__.return_value
         with (
             mock.patch.object(app.os, "name", "nt"),
-            mock.patch.object(app, "is_port_free", return_value=True),
-            mock.patch.object(app, "_listening_process", return_value=(4321, "other.exe")),
-            mock.patch.object(app, "next_free_port", side_effect=record),
+            mock.patch.object(app.socket, "SO_EXCLUSIVEADDRUSE", 0xFFFFFFFB, create=True),
+            mock.patch.object(app.socket, "socket", return_value=context_socket),
         ):
-            with self.assertRaises(Stop):
-                app._complete_bridge_plan(plan, [])
-            self.assertEqual(seen, [21501])
-            with self.assertRaises(app.PortConflictError):
-                app._complete_bridge_plan({**plan, "allow_port_fallback": False}, [])
+            # Windows 上用独占绑定探测，才能发现监听在 0.0.0.0 上的其他程序。
+            self.assertTrue(app.is_port_free(21500))
+            bound_socket.setsockopt.assert_called_once_with(app.socket.SOL_SOCKET, 0xFFFFFFFB, 1)
+            # 探测失败时查监听表：有其他程序在监听才算占用，自己或没有监听者都不算。
+            for holder, expected in ((4321, False), (0, True), (os.getpid(), True)):
+                with mock.patch.object(app, "_listening_process", return_value=(holder, "x.exe")) as lookup:
+                    self.assertEqual(app.port_only_held_by_closed_connections(21500, "127.0.0.1"), expected)
+                lookup.assert_called_once_with(21500, "127.0.0.1")
 
     def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
         if os.name == "nt":
-            self.assertFalse(app.port_only_held_by_closed_connections(21080))
-            return
+            self.skipTest("Windows 上改查系统监听表，见上一个用例")
         server = socket.socket()
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", 0))

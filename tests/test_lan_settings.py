@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import json
 import tempfile
 import unittest
@@ -220,7 +221,13 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING> mtu 4000
             self.assertTrue(app.is_port_free(21080, LAN_LISTEN_HOST))
 
         bound_socket.bind.assert_called_once_with((LAN_LISTEN_HOST, 21080))
-        bound_socket.setsockopt.assert_not_called()
+        # 不得开启地址复用；Windows 上只允许设置独占绑定（用来发现 0.0.0.0 上的占用）。
+        if os.name == "nt":
+            bound_socket.setsockopt.assert_called_once_with(
+                app.socket.SOL_SOCKET, app.socket.SO_EXCLUSIVEADDRUSE, 1
+            )
+        else:
+            bound_socket.setsockopt.assert_not_called()
 
     def test_update_network_settings_persists_value_and_preserves_other_settings(self) -> None:
         self.save_network_state(False)

@@ -7531,6 +7531,11 @@ def remembered_port_for_node(state: dict[str, Any], node_id: str) -> int | None:
 
 def is_port_free(port: int, listen_host: str = LOCAL_PROXY_LISTEN_HOST) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if os.name == "nt" and exclusive is not None:
+            # Windows 默认允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，
+            # 普通绑定探测发现不了这种占用；独占绑定会失败，从而把它识别出来。
+            s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
         try:
             s.bind((listen_host, port))
         except OSError:
@@ -7544,10 +7549,12 @@ def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PRO
     POSIX 上代理停止后，旧连接的残留会让不带 SO_REUSEADDR 的绑定失败一段时间，
     而代理监听器（Socks5LogProxy.start）带 SO_REUSEADDR，仍能立即绑定。
     只有“本机没有程序在监听该端口”且“按监听器的方式能绑定”同时成立才返回 True。
-    Windows 上 SO_REUSEADDR 允许绑定正在被监听的端口，且没有这种残留问题，所以直接返回 False。
+    Windows 上独占绑定探测在旧连接残留期间同样会失败，那里改查系统监听表：
+    没有其他程序在与 listen_host 重叠的地址上监听该端口，就不算占用。
     """
     if os.name == "nt":
-        return False
+        holder_pid, _holder_name = _listening_process(port, listen_host)
+        return holder_pid in (0, os.getpid())
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.5)
         try:
@@ -8165,14 +8172,6 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         if listen_host != LOCAL_PROXY_LISTEN_HOST
         else is_port_free(preferred_port)
     )
-    fallback_start = preferred_port
-    if port_free and os.name == "nt":
-        # Windows 允许在别的程序已监听 0.0.0.0:端口 时再绑定 127.0.0.1:端口，绑定探测发现不了，
-        # 所以再查一次监听表，避免两个程序同时监听同一端口。
-        holder_pid, _holder_name = _listening_process(preferred_port, listen_host)
-        port_free = holder_pid in (0, os.getpid())
-        # 这种占用绑定探测发现不了，改用临时端口时必须从下一个端口找起。
-        fallback_start = preferred_port if port_free else preferred_port + 1
     if not port_free and not plan.get("require_exact_port"):
         # 刚停止又启动同一节点时，旧连接残留不算占用，否则固定端口会被误报冲突。
         port_free = port_only_held_by_closed_connections(preferred_port, listen_host)
@@ -8191,9 +8190,9 @@ def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dic
         local_port = next_free_public_proxy_port(preferred_port, listen_host)
     else:
         local_port = (
-            next_free_port(fallback_start, listen_host)
+            next_free_port(preferred_port, listen_host)
             if listen_host != LOCAL_PROXY_LISTEN_HOST
-            else next_free_port(fallback_start)
+            else next_free_port(preferred_port)
         )
     core_port = next_free_port(max(local_port + 1000, 23080))
     bridge_id = stable_id(str(plan["node_id"]), str(local_port), str(plan["core"]))
