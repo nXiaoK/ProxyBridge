@@ -8071,6 +8071,83 @@ def _popen_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+_WINDOWS_CHILD_JOB: Any = None
+_WINDOWS_CHILD_JOB_LOCK = threading.Lock()
+
+
+def _windows_child_job() -> Any:
+    """创建（只创建一次）带 KILL_ON_JOB_CLOSE 的 Job 对象，失败时返回 None。"""
+    global _WINDOWS_CHILD_JOB
+    with _WINDOWS_CHILD_JOB_LOCK:
+        if _WINDOWS_CHILD_JOB is not None:
+            return _WINDOWS_CHILD_JOB or None
+        _WINDOWS_CHILD_JOB = False
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimits),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # 9 = JobObjectExtendedLimitInformation
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+            return None
+        _WINDOWS_CHILD_JOB = (kernel32, job)
+        return _WINDOWS_CHILD_JOB
+
+
+def bind_child_to_backend_lifetime(process: Any) -> None:
+    """Windows：让核心子进程随后端一起结束。
+
+    后端被强制结束时（托盘退出用 TerminateProcess、任务管理器、Ctrl+Break）来不及清理，
+    sing-box / xray 会留在后台。Job 对象的句柄随后端进程关闭，系统会结束其中的子进程。
+    其他系统靠进程组和退出清理，这里不做任何事；失败只是退回原有行为。
+    """
+    if os.name != "nt":
+        return
+    try:
+        job = _windows_child_job()
+        handle = getattr(process, "_handle", None)
+        if job and handle:
+            kernel32, job_handle = job
+            kernel32.AssignProcessToJobObject(job_handle, int(handle))
+    except Exception:
+        pass
+
+
 def terminate_process(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
@@ -8265,6 +8342,7 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             bufsize=0,
             **_popen_kwargs(),
         )
+        bind_child_to_backend_lifetime(process)
     except OSError as exc:
         raise CoreStartError(f"{core} 进程启动失败: {exc}") from exc
     log_stream = getattr(process, "stdout", None)
@@ -13128,6 +13206,7 @@ def test_node(
                         stderr=subprocess.STDOUT,
                         **_popen_kwargs(),
                     )
+                    bind_child_to_backend_lifetime(process)
                     with PROCESS_LOCK:
                         TEST_PROCESS_TABLE[test_id] = process
             finally:
@@ -15186,6 +15265,9 @@ def main(argv: list[str] | None = None) -> None:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, handle_shutdown_signal)
     signal.signal(signal.SIGINT, handle_shutdown_signal)
+    if hasattr(signal, "SIGBREAK"):
+        # Windows 的 Ctrl+Break 默认直接结束进程，不做任何清理。
+        signal.signal(signal.SIGBREAK, handle_shutdown_signal)
     port = safe_int(args.port if args.port is not None else os.environ.get("PROXY_BRIDGE_PORT"), DEFAULT_SERVER_PORT)
     if port <= 0 or port > 65535:
         raise SystemExit(f"无效端口: {port}")
