@@ -7550,11 +7550,19 @@ def port_only_held_by_closed_connections(port: int, listen_host: str = LOCAL_PRO
     而代理监听器（Socks5LogProxy.start）带 SO_REUSEADDR，仍能立即绑定。
     只有“本机没有程序在监听该端口”且“按监听器的方式能绑定”同时成立才返回 True。
     Windows 上独占绑定探测在旧连接残留期间同样会失败，那里改查系统监听表：
-    没有其他程序在与 listen_host 重叠的地址上监听该端口，就不算占用。
+    没有任何程序（包括本程序的其他节点）在与 listen_host 重叠的地址上监听该端口，
+    并且普通绑定能成功（排除系统保留端口），才不算占用。
     """
     if os.name == "nt":
         holder_pid, _holder_name = _listening_process(port, listen_host)
-        return holder_pid in (0, os.getpid())
+        if holder_pid != 0:
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((listen_host, port))
+            except OSError:
+                return False
+        return True
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.5)
         try:

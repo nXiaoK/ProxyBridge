@@ -1437,11 +1437,15 @@ class ParserTests(unittest.TestCase):
             # Windows 上用独占绑定探测，才能发现监听在 0.0.0.0 上的其他程序。
             self.assertTrue(app.is_port_free(21500))
             bound_socket.setsockopt.assert_called_once_with(app.socket.SOL_SOCKET, 0xFFFFFFFB, 1)
-            # 探测失败时查监听表：有其他程序在监听才算占用，自己或没有监听者都不算。
-            for holder, expected in ((4321, False), (0, True), (os.getpid(), True)):
+            # 探测失败时查监听表：有程序在监听（含本程序的其他节点）就是占用，没有监听者才不算。
+            for holder, expected in ((4321, False), (os.getpid(), False), (0, True)):
                 with mock.patch.object(app, "_listening_process", return_value=(holder, "x.exe")) as lookup:
                     self.assertEqual(app.port_only_held_by_closed_connections(21500, "127.0.0.1"), expected)
                 lookup.assert_called_once_with(21500, "127.0.0.1")
+            # 没有监听者但普通绑定也失败（如系统保留端口）：仍算占用。
+            bound_socket.bind.side_effect = OSError("reserved")
+            with mock.patch.object(app, "_listening_process", return_value=(0, "")):
+                self.assertFalse(app.port_only_held_by_closed_connections(21500, "127.0.0.1"))
 
     def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
         if os.name == "nt":
