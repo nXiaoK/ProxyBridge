@@ -8491,14 +8491,7 @@ def _run_prepared_bridge(plan: dict[str, Any], command: list[str]) -> dict[str, 
             bridge["node_name"] = current_node.get("name")
             bridge["protocol"] = current_node.get("protocol")
             bridge["region"] = current_node.get("region")
-            # 同一节点换了端口或核心启动（例如这次改用临时端口）时，旧的已停止记录不再保留，
-            # 否则列表里同一个节点会出现两条。
-            state["bridges"] = [
-                b
-                for b in state["bridges"]
-                if b.get("id") != bridge_id
-                and (b.get("node_id") != node_id or b.get("status") in ACTIVE_BRIDGE_STATUSES)
-            ]
+            state["bridges"] = [b for b in state["bridges"] if b.get("id") != bridge_id]
             state["bridges"].append(bridge)
             save_state(state)
         return bridge
