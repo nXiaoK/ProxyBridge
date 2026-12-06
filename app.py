@@ -585,6 +585,8 @@ class PortConflictError(RuntimeError):
         self.port = port
         self.holder = holder
         self.fixed = fixed
+        # 启动浏览器时触发的冲突会填入已创建的浏览器记录 ID。
+        self.instance_id = ""
         label = "固定端口" if fixed else "端口"
         super().__init__(f"{label} {port} 已被{holder.get('description') or '其他程序'}占用")
 
@@ -8507,9 +8509,14 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
     operation_registered = False
     try:
         if not bridge:
-            bridge = start_bridge(
-                {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
-            )
+            try:
+                bridge = start_bridge(
+                    {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+                )
+            except PortConflictError as exc:
+                # 记录此时已创建；带回记录 ID，界面确认改用临时端口后重试同一条记录，不再新建。
+                exc.instance_id = instance_id
+                raise
         local_port = safe_int(bridge.get("port"), 0)
         if local_port <= 0:
             raise RuntimeError("当前节点没有可用的本地代理端口")
@@ -8762,9 +8769,14 @@ def _launch_browser(payload: dict[str, Any]) -> dict[str, Any]:
 
     if not bridge:
         # 启动浏览器时顺带启动节点：固定端口被占用同样报冲突，界面确认后带 allow_port_fallback 重试。
-        bridge = start_bridge(
-            {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
-        )
+        try:
+            bridge = start_bridge(
+                {"node_id": node_id, "core": "auto", "allow_port_fallback": payload.get("allow_port_fallback") is True}
+            )
+        except PortConflictError as exc:
+            # 记录此时已创建；带回记录 ID，界面确认改用临时端口后重试同一条记录，不再新建。
+            exc.instance_id = str(instance["id"])
+            raise
 
     # 出口查询是网络请求，必须在关机屏障之外完成；失败时回退到节点地区表。
     exit_locale = browser_launch_exit_locale(
@@ -13934,11 +13946,10 @@ def error_response(handler: BaseHTTPRequestHandler, exc: Exception, status: int 
     log_event(f"{handler.command} {safe_path} 失败:{safe_message}", level="error", category="接口")
     if isinstance(exc, PortConflictError):
         # 端口冲突带上结构化信息，界面据此说明占用方并询问是否改用临时端口。
-        json_response(
-            handler,
-            {"error": safe_message, "code": "port_conflict", "port": exc.port, "fixed": exc.fixed, "holder": exc.holder},
-            409,
-        )
+        conflict = {"error": safe_message, "code": "port_conflict", "port": exc.port, "fixed": exc.fixed, "holder": exc.holder}
+        if exc.instance_id:
+            conflict["instance_id"] = exc.instance_id
+        json_response(handler, conflict, 409)
         return
     json_response(handler, {"error": safe_message}, status)
 

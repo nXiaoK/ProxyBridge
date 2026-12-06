@@ -519,7 +519,10 @@ async function apiWithPortFallback(path, payload) {
       }
     );
     if (!confirmed) throw error;
-    return api(path, { ...payload, allow_port_fallback: true });
+    // 启动浏览器时后端已建好记录，重试沿用同一条记录，避免再新建一条。
+    const retry = { ...payload, allow_port_fallback: true };
+    if (conflict.instance_id) retry.instance_id = conflict.instance_id;
+    return api(path, retry);
   }
 }
 

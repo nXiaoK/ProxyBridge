@@ -1391,6 +1391,18 @@ class ParserTests(unittest.TestCase):
             app.LOG_PROXY_TABLE.clear()
             app.LOG_PROXY_TABLE.update(old_log_proxy_table)
 
+    def test_port_conflict_response_carries_browser_record_id(self):
+        handler = mock.Mock(path="/api/browser/launch", command="POST")
+        exc = app.PortConflictError(21338, {"kind": "process", "description": "程序「nginx」（PID 1）"}, fixed=True)
+        with mock.patch.object(app, "json_response") as respond, mock.patch.object(app, "log_event"):
+            app.error_response(handler, exc)
+            self.assertNotIn("instance_id", respond.call_args.args[1])
+            # 启动浏览器时已创建记录：带回记录 ID，界面重试时沿用，不再新建一条。
+            exc.instance_id = "browser-1"
+            app.error_response(handler, exc)
+        payload, status = respond.call_args.args[1:]
+        self.assertEqual((payload["code"], payload["instance_id"], status), ("port_conflict", "browser-1", 409))
+
     def test_port_residue_check_distinguishes_listener_from_closed_connections(self):
         if os.name == "nt":
             self.assertFalse(app.port_only_held_by_closed_connections(21080))
