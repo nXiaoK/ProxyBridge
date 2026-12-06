@@ -578,6 +578,17 @@ class CoreStartError(RuntimeError):
     pass
 
 
+class PortConflictError(RuntimeError):
+    """节点的本地代理端口已被占用；holder 说明占用方，供界面提示。"""
+
+    def __init__(self, port: int, holder: dict[str, Any], *, fixed: bool) -> None:
+        self.port = port
+        self.holder = holder
+        self.fixed = fixed
+        label = "固定端口" if fixed else "端口"
+        super().__init__(f"{label} {port} 已被{holder.get('description') or '其他程序'}占用")
+
+
 class CoreUploadTooLarge(ValueError):
     pass
 
@@ -3399,6 +3410,8 @@ def public_node(node: dict[str, Any]) -> dict[str, Any]:
         "server": node.get("server"),
         "port": node.get("port"),
         "region": node.get("region"),
+        # 该节点固定使用的本地代理端口（按节点 ID 计算，跨设备一致）。
+        "fixed_port": fixed_port_for_node(str(node.get("id") or "")),
         "region_code": node_region_code(node.get("region")),
         "region_override": str(node.get("region_override") or ""),
         "favorite": node.get("favorite") is True,
@@ -7539,6 +7552,102 @@ def next_free_port(
     raise RuntimeError("没有可用的本地端口")
 
 
+# 非 Docker 模式下本地代理端口的范围大小：与原先从 DEFAULT_SOCKS_PORT 起向后扫描的范围一致（21080–22079）。
+LOCAL_PROXY_PORT_RANGE_SIZE = 1000
+
+
+def proxy_port_range() -> tuple[int, int]:
+    """本地代理端口的取值范围（含两端）；Docker 模式下为已发布的端口范围。"""
+    if docker_mode():
+        return docker_proxy_port_range()
+    return DEFAULT_SOCKS_PORT, DEFAULT_SOCKS_PORT + LOCAL_PROXY_PORT_RANGE_SIZE - 1
+
+
+def fixed_port_for_node(node_id: str) -> int:
+    """按节点 ID 计算固定的本地代理端口。
+
+    节点 ID 由协议、服务器、端口和节点原始内容哈希得到，与设备无关，所以同一订阅里的同一
+    节点在任何设备上都得到同一个端口（前提是端口范围相同；Docker 模式的范围可由环境变量调整）。
+    """
+    start, end = proxy_port_range()
+    digest = hashlib.sha256(b"proxybridge-node-port\0" + str(node_id).encode("utf-8", "ignore")).digest()
+    return start + int.from_bytes(digest[:8], "big") % (end - start + 1)
+
+
+def _listening_process(port: int) -> tuple[int, str]:
+    """查出监听该 TCP 端口的进程 (pid, 进程名)；查不到返回 (0, "")。只用系统自带命令，失败不抛错。"""
+
+    def run(command: list[str]) -> str:
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True, timeout=3, check=False, **_popen_kwargs()
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return completed.stdout or ""
+
+    if os.name == "nt":
+        pid = 0
+        for line in run(["netstat", "-ano", "-p", "TCP"]).splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port):
+                pid = safe_int(parts[4], 0)
+                break
+        if pid <= 0:
+            return 0, ""
+        row = run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]).strip().splitlines()
+        name = row[0].split(",")[0].strip('"') if row and row[0].startswith('"') else ""
+        return pid, name
+    pid, name = 0, ""
+    for line in run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"]).splitlines():
+        if line.startswith("p") and not pid:
+            pid = safe_int(line[1:], 0)
+        elif line.startswith("c") and pid and not name:
+            name = line[1:].strip()
+    if pid:
+        return pid, name
+    # 没有 lsof 的 Linux 环境（如精简容器）退回 ss。
+    for line in run(["ss", "-H", "-ltnp", f"sport = :{port}"]).splitlines():
+        match = re.search(r'users:\(\("([^"]*)",pid=(\d+)', line)
+        if match:
+            return safe_int(match.group(2), 0), match.group(1)
+    return 0, ""
+
+
+def describe_port_holder(port: int, *, exclude_node_id: str = "") -> dict[str, Any]:
+    """说明是谁占用了本地代理端口：本程序的其他节点、智能网关，或外部进程（名称与 PID）。"""
+    with STATE_LOCK:
+        state = load_state()
+        for bridge in state.get("bridges", []):
+            if (
+                bridge.get("status") in ACTIVE_BRIDGE_STATUSES
+                and safe_int(bridge.get("port"), 0) == port
+                and str(bridge.get("node_id") or "") != exclude_node_id
+            ):
+                name = str(bridge.get("node_name") or bridge.get("node_id") or "")
+                return {
+                    "kind": "bridge",
+                    "node_id": str(bridge.get("node_id") or ""),
+                    "node_name": name,
+                    "description": f"本程序正在运行的节点「{name}」",
+                }
+    with SMART_GATEWAY_LOCK:
+        gateway = SMART_GATEWAY_TABLE.get(SMART_GATEWAY_ID)
+    if gateway is not None and gateway.is_alive() and safe_int(gateway.listen_port, 0) == port:
+        return {"kind": "gateway", "description": "本程序的智能网关"}
+    pid, name = _listening_process(port)
+    if pid == os.getpid():
+        return {"kind": "self", "pid": pid, "process": name, "description": "本程序的其他服务"}
+    if pid:
+        return {
+            "kind": "process",
+            "pid": pid,
+            "process": name,
+            "description": f"程序「{name or '未知'}」（PID {pid}）",
+        }
+    return {"kind": "unknown", "description": "其他程序（无法识别具体进程）"}
+
+
 def docker_proxy_port_range() -> tuple[int, int]:
     start = safe_int(os.environ.get("PROXY_BRIDGE_PROXY_PORT_START"), DEFAULT_SOCKS_PORT)
     end = safe_int(os.environ.get("PROXY_BRIDGE_PROXY_PORT_END"), DEFAULT_DOCKER_PROXY_PORT_END)
@@ -7939,11 +8048,8 @@ def _prepare_bridge_start(payload: dict[str, Any]) -> dict[str, Any]:
         normalize_node_core_settings(node)
         core_attempts = core_attempt_order(node, requested_core)
         core = core_attempts[0]
-        preferred_port = requested_port or remembered_port_for_node(state, node_id)
-        if docker_mode() and preferred_port is not None:
-            start, end = docker_proxy_port_range()
-            if not start <= preferred_port <= end:
-                preferred_port = None
+        # 没有指定端口时使用按节点 ID 算出的固定端口，不再沿用上次碰巧分配到的端口。
+        preferred_port = requested_port or fixed_port_for_node(node_id)
         listen_host = proxy_listen_host(state)
         lan_security = normalize_lan_security((state.get("settings") or {}).get("lan_security"))
     return {
@@ -7953,6 +8059,8 @@ def _prepare_bridge_start(payload: dict[str, Any]) -> dict[str, Any]:
         "requested_port": requested_port,
         # 自动切换必须复用原端口；普通启动仍允许寻找相邻空闲端口。
         "require_exact_port": payload.get("_require_exact_port") is True,
+        # 端口被占用时是否改用相邻的空闲端口：仅在用户确认，或启动时自动恢复（无人值守）时允许。
+        "allow_port_fallback": payload.get("allow_port_fallback") is True or preserve_traffic,
         "core": core,
         "core_attempts": core_attempts,
         "preferred_port": preferred_port,
@@ -7978,16 +8086,31 @@ def _retarget_core_command(command: list[str], core: str, config_path: Path) -> 
 
 def _complete_bridge_plan(plan: dict[str, Any], command: list[str]) -> tuple[dict[str, Any], list[str]]:
     listen_host = str(plan.get("listen_host") or LOCAL_PROXY_LISTEN_HOST)
-    if docker_mode():
-        local_port = next_free_public_proxy_port(plan.get("preferred_port"), listen_host)
+    preferred_port = safe_int(plan.get("preferred_port"), 0) or fixed_port_for_node(str(plan["node_id"]))
+    port_free = (
+        is_port_free(preferred_port, listen_host)
+        if listen_host != LOCAL_PROXY_LISTEN_HOST
+        else is_port_free(preferred_port)
+    )
+    if port_free:
+        local_port = preferred_port
+    elif plan.get("require_exact_port"):
+        raise ValueError("原代理端口已被占用，取消自动切换")
+    elif not plan.get("allow_port_fallback"):
+        # 固定端口不自动换号：说明占用方，由用户决定停掉占用方还是这一次改用临时端口。
+        raise PortConflictError(
+            preferred_port,
+            describe_port_holder(preferred_port, exclude_node_id=str(plan["node_id"])),
+            fixed=plan.get("requested_port") is None,
+        )
+    elif docker_mode():
+        local_port = next_free_public_proxy_port(preferred_port, listen_host)
     else:
         local_port = (
-            next_free_port(plan.get("preferred_port"), listen_host)
+            next_free_port(preferred_port, listen_host)
             if listen_host != LOCAL_PROXY_LISTEN_HOST
-            else next_free_port(plan.get("preferred_port"))
+            else next_free_port(preferred_port)
         )
-    if plan.get("require_exact_port") and local_port != plan.get("requested_port"):
-        raise ValueError("原代理端口已被占用，取消自动切换")
     core_port = next_free_port(max(local_port + 1000, 23080))
     bridge_id = stable_id(str(plan["node_id"]), str(local_port), str(plan["core"]))
     config = generate_config(str(plan["core"]), dict(plan["node"]), core_port)
@@ -10914,6 +11037,8 @@ def last_session_payload(state: dict[str, Any]) -> dict[str, Any]:
                 **item,
                 # 旧记录没有逐个节点的时间，退回整组记录的更新时间。
                 "started_at": item["started_at"] or session["updated_at"],
+                # 显示节点的固定端口：重新开启时用的就是它。
+                "port": fixed_port_for_node(item["node_id"]),
                 "node_name": str(node.get("name") or item["node_name"]) if node else item["node_name"],
                 "region": str(node.get("region") or "") if node else "",
                 "region_code": node_region_code(node.get("region")) if node else "",
@@ -10941,44 +11066,24 @@ def start_last_session(node_ids: Any = None) -> dict[str, Any]:
     failed: list[dict[str, str]] = []
     skipped = missing = 0
 
-    def attempt(item: dict[str, Any], *, keep_port: bool) -> BaseException | None:
-        payload: dict[str, Any] = {"node_id": item["node_id"], "core": item["core"]}
-        if keep_port and item["port"]:
-            payload["port"] = item["port"]
-        try:
-            bridge = start_bridge(payload)
-        except Exception as exc:
-            return exc
-        started.append(bridge)
-        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
-        return None
-
-    def fail(item: dict[str, Any], error: BaseException) -> None:
-        failed.append({"node_id": item["node_id"], "node_name": item["node_name"], "error": str(error)[:300]})
-        log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{error}", level="error", category="代理")
-
-    # 第一轮都沿用上次的端口，方便已按该端口配置的客户端。原端口不可用的节点留到第二轮
-    # 再自动分配端口：此时其余节点已占住各自的原端口，自动分配不会抢到别的节点上次用的端口。
-    retry: list[dict[str, Any]] = []
+    # 每个节点都用自己的固定端口启动；端口被占用时不自动换号，把占用方写进失败原因。
     for item in pending:
         if not item["exists"]:
             missing += 1
-        elif item["running"]:
+            continue
+        if item["running"]:
             skipped += 1
-        else:
-            error = attempt(item, keep_port=True)
-            if error is None:
-                continue
-            if item["port"] and not SHUTTING_DOWN.is_set():
-                retry.append(item)
-            else:
-                fail(item, error)
-    for item in retry:
-        error = attempt(item, keep_port=False)
-        if error is not None:
-            fail(item, error)
+            continue
+        try:
+            bridge = start_bridge({"node_id": item["node_id"], "core": item["core"]})
+        except Exception as exc:
+            failed.append({"node_id": item["node_id"], "node_name": item["node_name"], "error": str(exc)[:300]})
+            log_event(f"开启上次的节点失败:{item['node_name'] or item['node_id']}:{exc}", level="error", category="代理")
+            continue
+        started.append(bridge)
+        log_event(f"启动本地代理:{bridge.get('node_name', '')} → {bridge.get('socks_url', '')}", category="代理")
     if started:
-        # 只刷新这些节点的「上次运行」时间；分组本身和记住的原端口不变。
+        # 只刷新这些节点的「上次运行」时间；分组本身不变。
         started_node_ids = {str(bridge.get("node_id") or "") for bridge in started}
         with STATE_LOCK:
             state = load_state()
@@ -13792,6 +13897,14 @@ def error_response(handler: BaseHTTPRequestHandler, exc: Exception, status: int 
     safe_path = _redact_pool_token_in_log_arg(handler.path)
     safe_message = webdav_sync.redact_sensitive_text(exc)
     log_event(f"{handler.command} {safe_path} 失败:{safe_message}", level="error", category="接口")
+    if isinstance(exc, PortConflictError):
+        # 端口冲突带上结构化信息，界面据此说明占用方并询问是否改用临时端口。
+        json_response(
+            handler,
+            {"error": safe_message, "code": "port_conflict", "port": exc.port, "fixed": exc.fixed, "holder": exc.holder},
+            409,
+        )
+        return
     json_response(handler, {"error": safe_message}, status)
 
 

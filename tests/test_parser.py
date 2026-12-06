@@ -1391,7 +1391,7 @@ class ParserTests(unittest.TestCase):
             app.LOG_PROXY_TABLE.clear()
             app.LOG_PROXY_TABLE.update(old_log_proxy_table)
 
-    def test_start_bridge_reuses_last_node_port_after_stop(self):
+    def test_start_bridge_uses_fixed_node_port_and_reports_conflicts(self):
         old_work_root = app.WORK_ROOT
         old_runtime_root = app.RUNTIME_ROOT
         old_state_path = app.STATE_PATH
@@ -1486,13 +1486,42 @@ class ParserTests(unittest.TestCase):
                 app.wait_for_port = lambda port, timeout=2.0: True
                 app.subprocess.Popen = FakePopen
                 app.Socks5LogProxy = FakeProxy
-                app.is_port_free = lambda port: True
+                # 固定端口只由节点 ID 决定：落在端口范围内，且不受上次碰巧用过的端口影响。
+                fixed_port = app.fixed_port_for_node(node_id)
+                self.assertEqual(fixed_port, app.fixed_port_for_node(node_id))
+                self.assertTrue(app.DEFAULT_SOCKS_PORT <= fixed_port < app.DEFAULT_SOCKS_PORT + 1000)
+                self.assertNotEqual(fixed_port, remembered_port)
+                self.assertNotEqual(fixed_port, app.fixed_port_for_node("another-node"))
 
+                # 固定端口被占用：不自动换号，报出占用方。
+                app.is_port_free = lambda port: port != fixed_port
+                holder = {"kind": "process", "pid": 4321, "process": "nginx", "description": "程序「nginx」（PID 4321）"}
+                with mock.patch.object(app, "describe_port_holder", return_value=holder) as describe:
+                    with self.assertRaises(app.PortConflictError) as raised:
+                        app.start_bridge({"node_id": node_id, "core": "auto"})
+                describe.assert_called_once_with(fixed_port, exclude_node_id=node_id)
+                self.assertEqual((raised.exception.port, raised.exception.fixed), (fixed_port, True))
+                self.assertEqual(str(raised.exception), f"固定端口 {fixed_port} 已被程序「nginx」（PID 4321）占用")
+                self.assertEqual(app.load_state()["bridges"][0]["id"], "old-bridge")
+
+                # 用户确认后，这一次改用相邻的空闲端口。
+                bridge = app.start_bridge({"node_id": node_id, "core": "auto", "allow_port_fallback": True})
+                self.assertEqual(bridge["port"], fixed_port + 1)
+                with mock.patch.object(app, "terminate_process"):
+                    app.stop_bridge(bridge["id"])
+
+                # 端口空闲时使用固定端口。
+                app.is_port_free = lambda port: True
                 bridge = app.start_bridge({"node_id": node_id, "core": "auto"})
 
-                self.assertEqual(bridge["port"], remembered_port)
-                self.assertEqual(bridge["socks_url"], f"socks5://127.0.0.1:{remembered_port}")
-                self.assertEqual(bridge["http_url"], f"http://127.0.0.1:{remembered_port}")
+                self.assertEqual(bridge["port"], fixed_port)
+                self.assertEqual(bridge["socks_url"], f"socks5://127.0.0.1:{fixed_port}")
+                self.assertEqual(bridge["http_url"], f"http://127.0.0.1:{fixed_port}")
+
+                # 占用方是本程序的另一个节点时，说明是哪个节点。
+                described = app.describe_port_holder(fixed_port, exclude_node_id="another-node")
+                self.assertEqual((described["kind"], described["node_name"]), ("bridge", "Port Memory"))
+                self.assertEqual(described["description"], "本程序正在运行的节点「Port Memory」")
         finally:
             app.WORK_ROOT = old_work_root
             app.RUNTIME_ROOT = old_runtime_root
