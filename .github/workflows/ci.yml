@@ -22,7 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS 端测试合并到下方 macos-static 单 Runner 串行执行，避免单次 push 同时申请 3 台 macOS Runner 触发排队超时。
+        os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
@@ -140,8 +141,10 @@ jobs:
           }
 
   macos-static:
-    name: macOS metadata and Swift
-    runs-on: macos-latest
+    name: macOS (Python 3.10 & 3.12, metadata and Swift)
+    # 固定使用 macos-15（arm64，官方支持至 2027-11），避开 macos-latest（macos-26）高峰期容量不足导致的 15 分钟排队取消；
+    # 在同一台 macOS Runner 内依次完成 Swift 静态检查与 Python 3.10/3.12 全量单测，兼顾覆盖率与排队成功率。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Validate plist
@@ -170,3 +173,23 @@ jobs:
             -target arm64-apple-macos13.0 \
             -module-cache-path "$RUNNER_TEMP/proxybridge-swift-cache" \
             scripts/atomic_replace_app.swift
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Run Python 3.10 tests and compile check
+        run: |
+          python -m pip install -r docker/requirements.txt -r desktop/requirements.txt
+          python -c "import importlib.util, yaml; assert importlib.util.find_spec('PIL'); assert importlib.util.find_spec('pystray'); assert yaml.safe_load('ok: true') == {'ok': True}"
+          python -m unittest discover -s tests -v
+          python -m compileall -q app.py app_payload.py app_update.py proxybridge_version.py webdav_sync.py remote_browser.py browser_fingerprint.py browser_cdp_controller.py mcp_protocol.py mcp_tools.py browser_broker.py desktop scripts/build_update_release.py tests
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python 3.12 tests and compile check
+        run: |
+          python -m pip install -r docker/requirements.txt -r desktop/requirements.txt
+          python -c "import importlib.util, yaml; assert importlib.util.find_spec('PIL'); assert importlib.util.find_spec('pystray'); assert yaml.safe_load('ok: true') == {'ok': True}"
+          python -m unittest discover -s tests -v
+          python -m compileall -q app.py app_payload.py app_update.py proxybridge_version.py webdav_sync.py remote_browser.py browser_fingerprint.py browser_cdp_controller.py mcp_protocol.py mcp_tools.py browser_broker.py desktop scripts/build_update_release.py tests
