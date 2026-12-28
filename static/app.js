@@ -32,6 +32,8 @@ const appState = {
   requestLogPage: { page: 1, page_count: 1, total: 0, filtered_total: 0, limit: 50, loaded: false },
   systemLogPage: { page: 1, page_count: 1, total: 0, filtered_total: 0, limit: 50, loaded: false },
   pool: null,
+  mcp: null,
+  mcpDetail: null,
   network: null,
   networkStatus: "loading",
   activeView: "overview",
@@ -121,10 +123,13 @@ let statusEventConnected = false;
 let nodeVirtualFrame = 0;
 const revealedSecrets = new Set();
 let browserPageFilter = { node: "all", status: "all", search: "", group: "all" };
+let activeMcpConfigTab = "streamable_http";
+let mcpFormDirty = false;
 
 const renderOverview = window.ProxyBridgePages.createOverviewRenderer({ $, appState, runningBridges, escapeHtml, formatLogTime, icon });
 const renderKernelPage = window.ProxyBridgePages.createKernelRenderer({ $, appState, browserEnabled, escapeHtml });
 const renderBrowserPage = window.ProxyBridgePages.createBrowserRenderer({ $, appState, browserPageFilter, browserUi, browserConfig, browserEnabled, remoteBrowserEnabled, escapeHtml, nodeById, safeRemoteBrowserUrl, formatRelativeTime, browserStatusLabel, uiCore });
+const renderMcpPage = window.ProxyBridgePages.createMcpRenderer({ $, appState, escapeHtml, formatLogTime, formatRelativeTime, revealedSecrets, getActiveConfigTab: () => activeMcpConfigTab });
 const renderNodeList = window.ProxyBridgePages.createNodeRenderer({ activeNodeId: () => currentNodeDetailId, $, appState, bridgeForNode, mostRecentBridgeForNode, browserEnabled, browserInstancesForNode, runningBrowserInstancesForNode, escapeHtml, icon, latencyCell, isNodeGroupCollapsed, groupAverageLatency, initials, filteredNodes, groupNodesBySubscription, renderSpeedTestTaskControls, updateBatchActionsBar, bindNodeCheckboxes, formatDuration, uiCore });
 // 节点页是「列表 + 详情」布局：列表刷新后同步刷新右侧详情栏，保证运行状态和测速结果实时更新。
 function renderNodes() {
@@ -145,7 +150,7 @@ const LATENCY_WARNING_MS = 300;
 const LATENCY_SLOW_MS = 800;
 
 // 侧边栏可切换的视图列表,顺序与 HTML 中 .nav-item / .view 一致。
-const VIEW_IDS = ["overview", "nodes", "subscriptions", "bridges", "pool", "browsers", "logs", "system", "settings", "cores", "sync", "diagnostics"];
+const VIEW_IDS = ["overview", "nodes", "subscriptions", "bridges", "pool", "browsers", "logs", "system", "settings", "cores", "sync", "mcp", "diagnostics"];
 
 function browserEnabled() {
   return appState.features?.browser !== false;
@@ -185,6 +190,8 @@ function setActiveView(view) {
     loadLogPage("system").catch((error) => showToast(error.message, "error"));
   } else if (view === "cores") {
     loadCoreCatalog().catch((error) => showToast(error.message, "error"));
+  } else if (view === "mcp") {
+    loadMcpStatus().catch((error) => showToast(error.message, "error"));
   }
 }
 
@@ -270,7 +277,7 @@ function setNodeDensity(value) {
 const COMMAND_PAGES = [
   ["overview", "概览"], ["nodes", "节点"], ["bridges", "运行中代理"], ["pool", "代理池与网关"],
   ["browsers", "指纹浏览器"], ["subscriptions", "订阅"], ["logs", "连接日志"],
-  ["settings", "通用设置"], ["cores", "内核管理"], ["sync", "WebDAV 同步"], ["diagnostics", "诊断中心"],
+  ["settings", "通用设置"], ["cores", "内核管理"], ["sync", "WebDAV 同步"], ["mcp", "MCP 服务"], ["diagnostics", "诊断中心"],
 ];
 
 function renderCommandResults() {
@@ -1916,7 +1923,17 @@ function renderActiveView({ force = false } = {}) {
       }, force);
       break;
     case "browsers":
-      renderWhenChanged("browsers", { instances: appState.browser_instances, nodes: appState.nodes, filter: browserPageFilter, selected: [...appState.selectedBrowserIds], sync: appState.sync?.enabled === true }, renderBrowserPage, force);
+      renderWhenChanged("browsers", { instances: appState.browser_instances, nodes: appState.nodes, filter: browserPageFilter, selected: [...appState.selectedBrowserIds], sync: appState.sync?.enabled === true, mcpActive: appState.mcp?.active_browser_ids || [] }, renderBrowserPage, force);
+      break;
+    case "mcp":
+      if (force || !mcpFormDirty) {
+        renderWhenChanged(
+          "mcp",
+          { detail: appState.mcpDetail, summary: appState.mcp, tab: activeMcpConfigTab, revealed: revealedSecrets.has("mcp:token") },
+          renderMcpPage,
+          force
+        );
+      }
       break;
     case "cores":
       renderKernelPage();
@@ -2014,6 +2031,15 @@ function applyStatusSnapshot(status) {
     for (const key of revealedSecrets) if (key.startsWith("pool:")) revealedSecrets.delete(key);
   }
   appState.pool = status.pool || null;
+  appState.mcp = status.mcp || null;
+  if (appState.activeView === "mcp" && !mcpFormDirty && status.mcp && appState.mcpDetail) {
+    if (
+      appState.mcpDetail.enabled !== status.mcp.enabled ||
+      appState.mcpDetail.session_count !== status.mcp.session_count
+    ) {
+      loadMcpStatus().catch(() => {});
+    }
+  }
   if (status.network && typeof status.network === "object") {
     appState.network = status.network;
     appState.networkStatus = "ready";
@@ -2069,6 +2095,17 @@ async function loadStatus({ forceFresh = false } = {}) {
   }
 }
 
+async function loadMcpStatus() {
+  const detail = await api("/api/mcp/status");
+  appState.mcpDetail = detail || null;
+  if (detail) appState.mcp = detail;
+  if (appState.activeView === "mcp") {
+    renderActiveView({ force: true });
+    i18n.apply(document);
+  }
+  return detail;
+}
+
 function render() {
   renderWhenChanged(
     "nav",
@@ -2093,7 +2130,7 @@ function render() {
   );
   refreshBrowserConfigTools();
   const footerStatus = $("#footerStatus");
-  if (footerStatus) footerStatus.textContent = `${appState.cores["sing-box"] || appState.cores.xray ? "核心正常" : "核心待安装"} · 局域网${appState.network?.allow_lan ? "已开启" : "关闭"} · ${appState.sync?.last_push_at ? `同步 ${formatRelativeTime(appState.sync.last_push_at)}` : "同步未运行"}`;
+  if (footerStatus) footerStatus.textContent = `${appState.cores["sing-box"] || appState.cores.xray ? "核心正常" : "核心待安装"} · 局域网${appState.network?.allow_lan ? "已开启" : "关闭"} · MCP ${appState.mcp?.enabled ? "已开启" : "关闭"} · ${appState.sync?.last_push_at ? `同步 ${formatRelativeTime(appState.sync.last_push_at)}` : "同步未运行"}`;
   const remoteLaunchModal = $("#remoteBrowserLaunchModal");
   const remoteLaunchHasCredentials = !$("#remoteBrowserLaunchSuccess").hidden;
   if (
@@ -5178,6 +5215,43 @@ async function handleAction(event) {
       input.type = input.type === "password" ? "text" : "password";
     } else if (action === "copy-lan-token") {
       if ($("#lanToken").value) await copyText($("#lanToken").value, { sensitive: true });
+    } else if (action === "select-mcp-config-tab") {
+      activeMcpConfigTab = button.dataset.mcpTab || "streamable_http";
+      renderActiveView({ force: true });
+    } else if (action === "reveal-mcp-token") {
+      if (revealedSecrets.has("mcp:token")) revealedSecrets.delete("mcp:token");
+      else revealedSecrets.add("mcp:token");
+      renderActiveView({ force: true });
+    } else if (action === "copy-mcp-token") {
+      const token = appState.mcpDetail?.token || "";
+      if (token) await copyText(token, { sensitive: true });
+    } else if (action === "copy-mcp-config") {
+      const tab = button.dataset.mcpTab || activeMcpConfigTab;
+      const content = appState.mcpDetail?.client_configs?.[tab]?.content || "";
+      if (content) await copyText(content, { sensitive: true });
+    } else if (action === "rotate-mcp-token") {
+      if (!(await confirmAction("轮换 MCP 令牌后，所有已连接的外部 Agent 会话将立即断开，需要使用新令牌重新配置。是否继续？", { title: "轮换 MCP 令牌", confirmLabel: "立即轮换" }))) return;
+      const res = await api("/api/mcp/token/rotate", {});
+      appState.mcpDetail = res.mcp || null;
+      appState.mcp = res.mcp || appState.mcp;
+      mcpFormDirty = false;
+      revealedSecrets.delete("mcp:token");
+      renderActiveView({ force: true });
+      showToast("MCP 令牌已轮换");
+    } else if (action === "disconnect-mcp-session") {
+      const res = await api("/api/mcp/sessions/disconnect", { session_id: button.dataset.session || "" });
+      appState.mcpDetail = res.mcp || appState.mcpDetail;
+      renderActiveView({ force: true });
+      showToast("已断开该 MCP 会话");
+    } else if (action === "disconnect-all-mcp-sessions") {
+      const res = await api("/api/mcp/sessions/disconnect", {});
+      appState.mcpDetail = res.mcp || appState.mcpDetail;
+      renderActiveView({ force: true });
+      showToast(`已断开 ${res.disconnected || 0} 个 MCP 会话`);
+    } else if (action === "refresh-mcp-status") {
+      mcpFormDirty = false;
+      await loadMcpStatus();
+      showToast("MCP 状态已刷新");
     } else if (action === "open-system-log-search") {
       appState.systemLogFilters.search = button.dataset.search || "";
       appState.systemLogPage.page = 1;
@@ -5839,6 +5913,28 @@ function bindEvents() {
     }
   });
   document.addEventListener("change", async (event) => {
+    if (event.target.matches("#mcpEnabledToggle")) {
+      const toggle = event.target;
+      toggle.disabled = true;
+      try {
+        const res = await api("/api/mcp/settings", { enabled: Boolean(toggle.checked) });
+        appState.mcpDetail = res.mcp || null;
+        appState.mcp = res.mcp || appState.mcp;
+        mcpFormDirty = false;
+        renderActiveView({ force: true });
+        showToast(toggle.checked ? "MCP 服务已开启" : "MCP 服务已关闭");
+      } catch (error) {
+        toggle.checked = !toggle.checked;
+        showToast(error.message, "error");
+      } finally {
+        toggle.disabled = false;
+      }
+      return;
+    }
+    if (event.target.closest("#mcpSettingsForm")) {
+      mcpFormDirty = true;
+      return;
+    }
     if (event.target.matches("#allowNonPublicSubscriptions")) {
       await saveSubscriptionSettings(event.target);
       return;
@@ -5901,6 +5997,43 @@ function bindEvents() {
   bindSyncBtn("syncPullBtn", "pull");
   bindSyncBtn("syncCheckBtn", "check");
   document.addEventListener("click", handleAction);
+  document.addEventListener("input", (event) => {
+    if (event.target.closest("#mcpSettingsForm")) mcpFormDirty = true;
+  });
+  document.addEventListener("submit", async (event) => {
+    const form = event.target.closest("#mcpSettingsForm");
+    if (!form) return;
+    event.preventDefault();
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit) submit.disabled = true;
+    try {
+      const permissions = {};
+      form.querySelectorAll(".mcp-perm-checkbox").forEach((input) => {
+        permissions[input.dataset.mcpPerm] = Boolean(input.checked);
+      });
+      const cidrs = String($("#mcpAllowedCidrs")?.value || "")
+        .split(/[\r\n,;]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const res = await api("/api/mcp/settings", {
+        permissions,
+        default_enable_cdp: Boolean($("#mcpDefaultEnableCdp")?.checked),
+        auto_screenshot_on_action: Boolean($("#mcpAutoScreenshot")?.checked),
+        allow_lan: Boolean($("#mcpAllowLan")?.checked),
+        max_sessions: Number($("#mcpMaxSessions")?.value || 8),
+        allowed_cidrs: cidrs,
+      });
+      appState.mcpDetail = res.mcp || null;
+      appState.mcp = res.mcp || appState.mcp;
+      mcpFormDirty = false;
+      renderActiveView({ force: true });
+      showToast("MCP 配置已保存");
+    } catch (error) {
+      showToast(error.message, "error");
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  });
   $("#commandSearch")?.addEventListener("input", renderCommandResults);
   document.querySelectorAll("[data-log-tab]").forEach((tab) => tab.addEventListener("click", () => setActiveView(tab.dataset.logTab)));
   document.querySelectorAll("[data-node-tab]").forEach((tab) => tab.addEventListener("click", () => {

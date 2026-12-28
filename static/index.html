@@ -89,6 +89,10 @@
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.7-5.6M20 12a8 8 0 0 1-13.7 5.6"/><path d="M18 3v4h-4M6 21v-4h4"/></svg>
             <span class="nav-label">WebDAV 同步</span>
           </button>
+          <button class="nav-item" type="button" data-view="mcp" aria-label="MCP 服务">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="9" y="14" width="6" height="6" rx="1.5"/><path d="M10 7h4M7 10v2a2 2 0 0 0 2 2h1M17 10v2a2 2 0 0 1-2 2h-1"/></svg>
+            <span class="nav-label">MCP 服务</span>
+          </button>
           <button class="nav-item" type="button" data-view="diagnostics" aria-label="诊断中心">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h3l2-5 4 10 2-5h5"/><circle cx="12" cy="12" r="9"/></svg>
             <span class="nav-label">诊断中心</span>
@@ -738,6 +742,21 @@
               <div class="sync-meta-row"><span>OpenSSL</span><span id="syncOpenssl">-</span></div>
             </div>
           </div>
+        </section>
+
+        <!-- ---------- MCP 服务视图 ---------- -->
+        <section class="view" data-view="mcp" aria-labelledby="mcpTitle" hidden>
+          <header class="view-toolbar">
+            <div class="view-heading">
+              <h1 id="mcpTitle" data-i18n>MCP 服务</h1>
+              <span class="countline" id="mcpStatusLine">正在读取 MCP 服务状态</span>
+            </div>
+            <div class="toolbar-controls">
+              <button class="toolbar-button danger" id="mcpDisconnectAll" type="button" data-action="disconnect-all-mcp-sessions" hidden data-i18n>断开全部会话</button>
+              <button class="toolbar-button" id="mcpRotateToken" type="button" data-action="rotate-mcp-token" data-i18n>轮换令牌</button>
+            </div>
+          </header>
+          <div class="view-body settings-body mcp-body" id="mcpContent"></div>
         </section>
 
         <!-- ---------- 诊断中心视图 ---------- -->

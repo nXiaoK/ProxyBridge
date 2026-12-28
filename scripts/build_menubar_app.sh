@@ -366,6 +366,10 @@ cp "$ROOT_DIR/webdav_sync.py" "$BRIDGE_DIR/webdav_sync.py"
 cp "$ROOT_DIR/remote_browser.py" "$BRIDGE_DIR/remote_browser.py"
 # 指纹浏览器配置、Cookie 格式与本机 CDP 客户端模块。
 cp "$ROOT_DIR/browser_fingerprint.py" "$BRIDGE_DIR/browser_fingerprint.py"
+# MCP 服务协议引擎、工具适配层与原生 CDP Computer Use 控制模块（均为纯标准库）。
+cp "$ROOT_DIR/browser_cdp_controller.py" "$BRIDGE_DIR/browser_cdp_controller.py"
+cp "$ROOT_DIR/mcp_protocol.py" "$BRIDGE_DIR/mcp_protocol.py"
+cp "$ROOT_DIR/mcp_tools.py" "$BRIDGE_DIR/mcp_tools.py"
 # 完整构建版本写入包内，运行时 API 与 macOS/Windows 文件元数据使用同一来源。
 cp "$ROOT_DIR/proxybridge_version.py" "$BRIDGE_DIR/proxybridge_version.py"
 # 软件更新：app_payload.py 是后端启动器（菜单栏 App 运行它而不是 app.py），app_update.py 负责检查与安装。

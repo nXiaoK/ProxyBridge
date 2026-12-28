@@ -1546,3 +1546,26 @@ tbody tr.node-group-header td {
 .last-session-item .row-button, .last-session-item .status-pill { flex: 0 0 auto; }
 .last-session-all { align-self: stretch; }
 .last-session-inline { width: min(460px, 100%); margin-top: 6px; padding: 12px; border: 0.5px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-panel); }
+
+/* MCP 服务视图 */
+.mcp-body { gap: var(--space-4); }
+.mcp-card { display: flex; flex-direction: column; gap: var(--space-3); }
+.mcp-perm-list { display: flex; flex-direction: column; gap: 6px; }
+.mcp-perm-row { padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+.mcp-perm-row.is-high-risk { border-color: color-mix(in oklab, var(--warning) 45%, var(--border-subtle)); }
+.mcp-options-grid { margin-top: var(--space-2); }
+.mcp-config-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--space-1); }
+.mcp-code-block { display: flex; flex-direction: column; gap: 8px; }
+.mcp-code-block pre {
+  margin: 0;
+  padding: 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+.mcp-code-block .toolbar-button { align-self: flex-start; }

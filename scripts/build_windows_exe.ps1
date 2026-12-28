@@ -1,4 +1,4 @@
-# Version 是写入产物的完整 SemVer；BuildNumber 是 Windows 四段文件版本的末段，均可由对应环境变量注入。
+﻿# Version 是写入产物的完整 SemVer；BuildNumber 是 Windows 四段文件版本的末段，均可由对应环境变量注入。
 param(
   [string]$Python = "",
   [switch]$SkipInstall,
@@ -238,6 +238,9 @@ $AppSource = Join-Path $RootDir "app.py"
 $WebDavSource = Join-Path $RootDir "webdav_sync.py"
 $RemoteBrowserSource = Join-Path $RootDir "remote_browser.py"
 $BrowserFingerprintSource = Join-Path $RootDir "browser_fingerprint.py"
+$BrowserCdpControllerSource = Join-Path $RootDir "browser_cdp_controller.py"
+$McpProtocolSource = Join-Path $RootDir "mcp_protocol.py"
+$McpToolsSource = Join-Path $RootDir "mcp_tools.py"
 $VersionModuleSource = Join-Path $RootDir "proxybridge_version.py"
 $AppPayloadSource = Join-Path $RootDir "app_payload.py"
 $AppUpdateSource = Join-Path $RootDir "app_update.py"
@@ -251,6 +254,10 @@ $addData = @(
   "$RemoteBrowserSource;.",
   # 指纹浏览器配置与 CDP 客户端模块同样由主模块静态导入。
   "$BrowserFingerprintSource;.",
+  # MCP 服务协议、工具适配与原生 CDP Computer Use 控制模块（纯标准库，默认关闭需手动开启）。
+  "$BrowserCdpControllerSource;.",
+  "$McpProtocolSource;.",
+  "$McpToolsSource;.",
   # 版本解析模块和构建生成的 VERSION 必须同时进入 onefile 临时目录。
   "$VersionModuleSource;.",
   "$BundledVersionPath;.",
@@ -285,6 +292,9 @@ $pyiArgs += @(
   # 明确声明隐藏导入，避免动态加载 app 时遗漏 Broker 客户端模块。
   "--hidden-import", "remote_browser",
   "--hidden-import", "browser_fingerprint",
+  "--hidden-import", "browser_cdp_controller",
+  "--hidden-import", "mcp_protocol",
+  "--hidden-import", "mcp_tools",
   "--hidden-import", "proxybridge_version",
   "--hidden-import", "app_payload",
   "--hidden-import", "app_update",

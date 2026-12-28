@@ -3,6 +3,7 @@ const test = require("node:test");
 const { createOverviewRenderer } = require("../static/pages/overview.js");
 const { createKernelRenderer } = require("../static/pages/kernels.js");
 const { createBrowserRenderer } = require("../static/pages/browsers.js");
+const { createMcpRenderer } = require("../static/pages/mcp.js");
 const { createNodeRenderer } = require("../static/pages/nodes.js");
 const browserConfig = require("../static/browser-config.js");
 
@@ -53,6 +54,71 @@ test("browser renderer handles real records without reporting unknown node regio
   assert.match(body.innerHTML, /data-ui-key="browser:browser"/);
   assert.match(body.innerHTML, /1\.1\.1\.1/);
   assert.doesNotMatch(body.innerHTML, /地区不一致/);
+});
+
+test("mcp page renderer escapes untrusted session/audit text and hides token by default", () => {
+  const content = element();
+  const statusLine = element();
+  const disconnectBtn = element();
+  const rotateBtn = element();
+  const token = "secret_token_value_1234567890abcdef";
+  const render = createMcpRenderer({
+    $: (selector) => ({
+      "#mcpContent": content,
+      "#mcpStatusLine": statusLine,
+      "#mcpDisconnectAll": disconnectBtn,
+      "#mcpRotateToken": rotateBtn,
+    }[selector] || element()),
+    appState: {
+      mcpDetail: {
+        enabled: true,
+        endpoint: "http://127.0.0.1:8787/mcp",
+        token,
+        has_token: true,
+        session_count: 1,
+        tool_count: 24,
+        permissions: { read: true, browser_lifecycle: true, browser_interact: true, browser_delete: false },
+        sessions: [{ session_id: "sess1234567890", client_name: "<script>bad</script>", remote_addr: "127.0.0.1", protocol_version: "2025-03-26", last_seen_at: 100 }],
+        audit: [{ ts: 100, tool: "browser_click", instance_id: "inst1", duration_ms: 12, ok: false, error: "<img onerror=x>" }],
+        client_configs: {
+          streamable_http: { note: "demo", content: `{"Authorization": "Bearer ${token}"}` },
+        },
+      },
+    },
+    escapeHtml,
+    formatLogTime: () => "10:00",
+    formatRelativeTime: () => "1 分钟前",
+    revealedSecrets: new Set(),
+    getActiveConfigTab: () => "streamable_http",
+  });
+  render();
+  assert.match(statusLine.textContent, /已开启/);
+  assert.match(content.innerHTML, /&lt;script>bad&lt;\/script>/);
+  assert.doesNotMatch(content.innerHTML, /<script>bad/);
+  assert.doesNotMatch(content.innerHTML, new RegExp(token));
+  assert.equal(disconnectBtn.hidden, false);
+});
+
+test("browser renderer shows MCP badge when instance is actively controlled by MCP", () => {
+  const body = element();
+  const list = { ...element(), querySelector: () => body };
+  const node = { id: "node", name: "Node", region_code: "US" };
+  const render = createBrowserRenderer({
+    $: (selector) => selector === "#browserNodeFilter" ? null : selector === "#browserList" ? list : selector === "#browserListRows" ? body : element(),
+    appState: {
+      nodes: [node],
+      mcp: { active_browser_ids: ["browser-active"] },
+      browser_instances: [{ id: "browser-active", node_id: "node", label: "Agent", status: "running" }],
+    },
+    browserPageFilter: { node: "all", status: "all", search: "" },
+    browserUi: { sortBrowserInstancesByRecentUse: (records) => records, browserInstanceLastUsedAt: () => 1 },
+    browserConfig,
+    browserEnabled: () => true, remoteBrowserEnabled: () => false, nodeById: () => node,
+    escapeHtml, safeRemoteBrowserUrl: () => "", formatRelativeTime: () => "now", browserStatusLabel: () => "运行中",
+    uiCore: { patchKeyedHtml: (target, html) => { target.innerHTML = html; } },
+  });
+  render();
+  assert.match(body.innerHTML, /title="外部 Agent 正在通过 MCP 操控此浏览器">MCP<\/span>/);
 });
 
 test("node page module renders stable keys and escapes node names", (t) => {

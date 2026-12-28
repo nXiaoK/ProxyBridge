@@ -9,5 +9,6 @@ import "./i18n.js";
 import "./pages/overview.js";
 import "./pages/kernels.js";
 import "./pages/browsers.js";
+import "./pages/mcp.js";
 import "./pages/nodes.js";
 import "./app.js";

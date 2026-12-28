@@ -16,6 +16,7 @@ import json
 import mimetypes
 import os
 import platform
+import queue
 import random
 import re
 import secrets
@@ -40,7 +41,10 @@ from pathlib import Path
 from typing import Any
 
 import app_update
+import browser_cdp_controller
 import browser_fingerprint
+import mcp_protocol
+import mcp_tools
 import webdav_sync
 from proxybridge_version import VERSION as APP_VERSION
 from remote_browser import RemoteBrowserBrokerClient, RemoteBrowserError
@@ -2980,6 +2984,8 @@ def empty_state() -> dict[str, Any]:
             # 自动切换默认关闭；绑定浏览器记录的节点始终禁止自动改变出口。
             "health": {"auto_switch": False},
             "updates": normalize_update_settings({}),
+            # MCP 服务配置：默认关闭，设备本地安全设置，不参与 WebDAV 同步。
+            "mcp": mcp_protocol.default_mcp_settings(),
         },
     }
 
@@ -3025,6 +3031,8 @@ def _normalize_loaded_state(state: Any, *, reset_running: bool = False) -> dict[
     health = state["settings"].get("health")
     state["settings"]["health"] = {"auto_switch": isinstance(health, dict) and health.get("auto_switch") is True}
     state["settings"]["updates"] = normalize_update_settings(state["settings"].get("updates"))
+    # MCP 服务配置：本地设备专属安全配置，旧状态文件默认关闭。
+    state["settings"]["mcp"] = mcp_protocol.normalize_mcp_settings(state["settings"].get("mcp"))
     state["last_session"] = normalize_last_session(state.get("last_session"))
     for node in state["nodes"]:
         normalize_node_core_settings(node)
@@ -5154,6 +5162,7 @@ def _status_payload(
             "sync_openssl": webdav_sync.openssl_available(),
             "network": network,
             "smart_gateway": smart_gateway_status_payload(state, lan_addresses=lan_addresses),
+            "mcp": mcp_status_payload(state, include_token=False),
             "version": APP_VERSION,
             "update": UPDATE_MANAGER.snapshot(
                 auto_check=normalize_update_settings(state["settings"].get("updates"))["auto_check"]
@@ -6133,10 +6142,301 @@ def rotate_pool_token() -> dict[str, Any]:
 
 
 def _redact_pool_token_in_log_arg(value: Any) -> Any:
-    if not isinstance(value, str) or "/pool/" not in value:
+    if not isinstance(value, str):
         return value
-    # Groups: prefix, "/pool/", token, optional rest → keep prefix + /pool/ + *** + rest
-    return _POOL_PATH_REDACT.sub(r"\1\2***\4", value)
+    result = _POOL_PATH_REDACT.sub(r"\1\2***\4", value) if "/pool/" in value else value
+    # 同步脱敏可能出现在错误信息中的 MCP Bearer Token
+    return _redact_mcp_text(result)
+
+
+# ---------------------------------------------------------------------------
+# MCP 服务：对外暴露给 AI Agent 的 Streamable HTTP / Stdio 协议与 CDP 管理
+# ---------------------------------------------------------------------------
+
+MCP_SERVER_LOCK = threading.Lock()
+MCP_SERVER: mcp_protocol.McpServer | None = None
+MCP_TOKEN_CACHE_LOCK = threading.Lock()
+MCP_ACTIVE_TOKEN_CACHE: str = ""
+
+
+def console_listen_port() -> int:
+    port = safe_int(os.environ.get("PROXY_BRIDGE_PORT"), DEFAULT_SERVER_PORT)
+    return port if 1 <= port <= 65535 else DEFAULT_SERVER_PORT
+
+
+BROWSER_CDP_MANAGER = browser_cdp_controller.BrowserCdpManager(
+    console_port_provider=console_listen_port
+)
+
+
+def _cache_active_mcp_token(token: str) -> None:
+    global MCP_ACTIVE_TOKEN_CACHE
+    with MCP_TOKEN_CACHE_LOCK:
+        MCP_ACTIVE_TOKEN_CACHE = str(token or "").strip()
+
+
+def _redact_mcp_text(text: str) -> str:
+    if not text:
+        return text
+    cleaned = webdav_sync.redact_sensitive_text(text)
+    with MCP_TOKEN_CACHE_LOCK:
+        token = MCP_ACTIVE_TOKEN_CACHE
+    if token and token in cleaned:
+        cleaned = cleaned.replace(token, "***")
+    env_token = str(os.environ.get("PROXY_BRIDGE_MCP_TOKEN") or "").strip()
+    if env_token and env_token in cleaned:
+        cleaned = cleaned.replace(env_token, "***")
+    return cleaned
+
+
+def wait_browser_cdp_endpoint(instance_id: str, timeout: float = 20.0) -> tuple[int, str] | None:
+    """在 STATE_LOCK 外同步等待新启动的本机浏览器写出 DevToolsActivePort 并回写状态。"""
+    deadline = time.monotonic() + max(0.5, min(float(timeout), 60.0))
+    while not SHUTTING_DOWN.is_set() and time.monotonic() < deadline:
+        with STATE_LOCK:
+            state = load_state()
+            instance = next(
+                (item for item in state.get("browser_instances", []) if str(item.get("id") or "") == instance_id),
+                None,
+            )
+            if not instance or instance.get("status") not in ACTIVE_BROWSER_STATUSES:
+                return None
+            endpoint = browser_cdp_endpoint({**instance, "cdp_port": None, "cdp_ws_path": ""})
+            if endpoint:
+                instance["cdp_port"], instance["cdp_ws_path"] = endpoint
+                save_state(state)
+                return endpoint
+        if not browser_process_is_active(instance_id):
+            return None
+        time.sleep(0.25)
+    return None
+
+
+def get_mcp_server() -> mcp_protocol.McpServer:
+    global MCP_SERVER
+    with MCP_SERVER_LOCK:
+        if MCP_SERVER is None:
+            server = mcp_protocol.McpServer(
+                server_name="ProxyBridge",
+                server_version=APP_VERSION,
+                instructions=(
+                    "ProxyBridge MCP Server：可查询代理节点、创建/启动/关闭/删除带独立代理与指纹的浏览器，"
+                    "并通过原生 CDP 执行页面导航、截图、语义快照、点击、输入、滚动、按键等 Computer Use 操作。"
+                    "截图坐标与 browser_click 的 (x, y) 均为 CSS 视口 1:1 逻辑坐标。"
+                ),
+                audit_logger=lambda message, level: log_event(message, level=level, category="MCP"),
+                redact_fn=_redact_mcp_text,
+            )
+            adapter = mcp_tools.McpBackendAdapter(
+                get_status=status_payload,
+                start_bridge=start_bridge,
+                stop_bridge=stop_bridge,
+                create_browser=create_browser_instances,
+                update_browser=update_browser_instance,
+                rebind_browser=rebind_browser_instances,
+                launch_browser=launch_browser,
+                stop_browser=stop_browser,
+                delete_browser=delete_browser_instance,
+                export_cookies=export_browser_cookies,
+                import_cookies=import_browser_cookies,
+                resolve_cdp_endpoint=_require_browser_cdp,
+                wait_cdp_endpoint=wait_browser_cdp_endpoint,
+                schedule_exit_check=schedule_browser_exit_check,
+                cdp_manager=BROWSER_CDP_MANAGER,
+                console_port=console_listen_port,
+            )
+            mcp_tools.register_proxybridge_mcp(server, adapter)
+            MCP_SERVER = server
+        return MCP_SERVER
+
+
+def _ensure_mcp_settings_in_state(state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    settings = state.get("settings")
+    if not isinstance(settings, dict):
+        settings = {}
+        state["settings"] = settings
+    cfg = mcp_protocol.normalize_mcp_settings(settings.get("mcp"))
+    changed = cfg != settings.get("mcp")
+    # 应用环境变量覆盖后若处于启用状态但持久化尚未生成 Token，则补齐一个。
+    effective, overrides = mcp_protocol.apply_mcp_env_overrides(cfg)
+    if effective["enabled"] and not cfg["token"] and not overrides["token_by_env"]:
+        cfg["token"] = mcp_protocol.new_mcp_token()
+        changed = True
+    settings["mcp"] = cfg
+    return cfg, changed
+
+
+def effective_mcp_settings(state: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, bool]]:
+    if state is None:
+        with STATE_LOCK:
+            loaded = load_state()
+            cfg, changed = _ensure_mcp_settings_in_state(loaded)
+            if changed:
+                save_state(loaded)
+    else:
+        cfg, _changed = _ensure_mcp_settings_in_state(state)
+    effective, overrides = mcp_protocol.apply_mcp_env_overrides(cfg)
+    _cache_active_mcp_token(str(effective.get("token") or ""))
+    return effective, overrides
+
+
+def mcp_endpoint_url() -> str:
+    return f"{console_base_url()}/mcp"
+
+
+def mcp_client_configs(endpoint: str, token: str) -> dict[str, Any]:
+    """生成可直接复制到各类 AI Agent 客户端的 MCP 接入配置示例（附中文说明）。"""
+    shown_token = token or "<请先开启 MCP 服务生成令牌>"
+    app_script = str((APP_ROOT / "app.py").resolve())
+    return {
+        "streamable_http": {
+            "label": "通用 Streamable HTTP (JSON)",
+            "note": "适用于支持 MCP Streamable HTTP（2025-03-26+）的客户端，如 Cursor、Windsurf、Antigravity、Claude Code 等。",
+            "content": json.dumps(
+                {
+                    "mcpServers": {
+                        "proxybridge": {
+                            "url": endpoint,
+                            "headers": {
+                                "Authorization": f"Bearer {shown_token}",
+                            },
+                        }
+                    }
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        },
+        "claude_code": {
+            "label": "Claude Code CLI",
+            "note": "在终端执行即可将本机 ProxyBridge 添加为 Claude Code 的 HTTP MCP 服务。",
+            "content": (
+                f'claude mcp add --transport http proxybridge "{endpoint}" '
+                f'--header "Authorization: Bearer {shown_token}"'
+            ),
+        },
+        "codex_toml": {
+            "label": "Codex (config.toml)",
+            "note": "将以下片段添加到 ~/.codex/config.toml，并在环境变量中配置 PROXY_BRIDGE_MCP_TOKEN。",
+            "content": (
+                "[mcp_servers.proxybridge]\n"
+                f'url = "{endpoint}"\n'
+                'bearer_token_env_var = "PROXY_BRIDGE_MCP_TOKEN"\n'
+            ),
+        },
+        "stdio_bridge": {
+            "label": "Stdio 桥接模式 (JSON)",
+            "note": "适用于仅支持本地 stdio 命令的 MCP 客户端；需保持 ProxyBridge 主程序运行。",
+            "content": json.dumps(
+                {
+                    "mcpServers": {
+                        "proxybridge": {
+                            "command": sys.executable or "python3",
+                            "args": [app_script, "--mcp-stdio", "--port", str(console_listen_port())],
+                            "env": {
+                                "PROXY_BRIDGE_MCP_TOKEN": shown_token,
+                            },
+                        }
+                    }
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        },
+    }
+
+
+def mcp_status_payload(
+    state: dict[str, Any] | None = None,
+    *,
+    include_token: bool = False,
+) -> dict[str, Any]:
+    effective, overrides = effective_mcp_settings(state)
+    endpoint = mcp_endpoint_url()
+    server = get_mcp_server()
+    sessions = server.list_sessions()
+    active_browsers = server.active_browser_instance_ids()
+    enabled_tools = [
+        spec_name
+        for spec_name in server.tool_names()
+    ]
+    payload: dict[str, Any] = {
+        "enabled": bool(effective.get("enabled")),
+        "endpoint": endpoint,
+        "has_token": bool(effective.get("token")),
+        "allow_lan": bool(effective.get("allow_lan")),
+        "allowed_cidrs": list(effective.get("allowed_cidrs") or []),
+        "permissions": dict(effective.get("permissions") or {}),
+        "permission_catalog": [
+            {"key": key, "default": default_on, "description": desc}
+            for key, (default_on, desc) in mcp_protocol.MCP_PERMISSION_DEFINITIONS.items()
+        ],
+        "max_sessions": int(effective.get("max_sessions") or mcp_protocol.MCP_MAX_SESSIONS_DEFAULT),
+        "default_enable_cdp": bool(effective.get("default_enable_cdp")),
+        "auto_screenshot_on_action": bool(effective.get("auto_screenshot_on_action")),
+        "overrides": overrides,
+        "session_count": len(sessions),
+        "active_browser_ids": active_browsers,
+        "tool_count": len(enabled_tools),
+        "computer_use_supported": browser_feature_enabled() and not remote_browser_feature_enabled(),
+    }
+    if include_token:
+        token = str(effective.get("token") or "")
+        payload["token"] = token
+        payload["sessions"] = sessions
+        payload["audit"] = server.recent_audit(50)
+        payload["client_configs"] = mcp_client_configs(endpoint, token)
+    return payload
+
+
+def update_mcp_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    with SHUTDOWN_LOCK:
+        with STATE_LOCK:
+            state = load_state()
+            current, _ = _ensure_mcp_settings_in_state(state)
+            updated = mcp_protocol.validate_mcp_settings_patch(payload, current)
+            state["settings"]["mcp"] = updated
+            save_state(state)
+            effective, _overrides = effective_mcp_settings(state)
+    server = get_mcp_server()
+    if not effective["enabled"]:
+        server.disconnect_all_sessions()
+        BROWSER_CDP_MANAGER.close_all()
+    else:
+        server.broadcast_notification("notifications/tools/list_changed")
+    notify_status_change()
+    state_label = "开启" if effective["enabled"] else "关闭"
+    log_event(f"MCP 服务设置已更新（状态：{state_label}）", category="MCP")
+    return {"ok": True, "mcp": mcp_status_payload(include_token=True)}
+
+
+def rotate_mcp_token() -> dict[str, Any]:
+    if str(os.environ.get("PROXY_BRIDGE_MCP_TOKEN") or "").strip():
+        raise ValueError("当前 MCP 令牌由环境变量 PROXY_BRIDGE_MCP_TOKEN 固定提供，无法在控制台轮换")
+    with SHUTDOWN_LOCK:
+        with STATE_LOCK:
+            state = load_state()
+            current, _ = _ensure_mcp_settings_in_state(state)
+            current["token"] = mcp_protocol.new_mcp_token()
+            state["settings"]["mcp"] = current
+            save_state(state)
+            _cache_active_mcp_token(current["token"])
+    disconnected = get_mcp_server().disconnect_all_sessions()
+    notify_status_change()
+    log_event(f"MCP 访问令牌已轮换，已断开 {disconnected} 个旧会话", category="MCP")
+    return {"ok": True, "disconnected": disconnected, "mcp": mcp_status_payload(include_token=True)}
+
+
+def disconnect_mcp_sessions(payload: dict[str, Any]) -> dict[str, Any]:
+    session_id = str((payload or {}).get("session_id") or "").strip()
+    server = get_mcp_server()
+    if session_id:
+        removed = 1 if server.disconnect_session(session_id) else 0
+    else:
+        removed = server.disconnect_all_sessions()
+    notify_status_change()
+    log_event(f"已断开 {removed} 个 MCP 会话", category="MCP")
+    return {"ok": True, "disconnected": removed, "mcp": mcp_status_payload(include_token=True)}
 
 
 def parse_pool_path(path: str) -> tuple[str | None, str | None, str | None]:
@@ -9591,6 +9891,7 @@ def remove_registered_browser_process(
 
 
 def stop_browser_instance_process(instance_id: str) -> int:
+    BROWSER_CDP_MANAGER.close_instance(instance_id)
     if remote_browser_feature_enabled():
         operation_id = remote_browser_pending_start_tokens([instance_id]).get(instance_id, "")
         generation = invalidate_remote_browser_generations([instance_id]).get(instance_id, 0)
@@ -14571,8 +14872,254 @@ class AppHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionError, OSError):
             return
 
+    def _is_trusted_mcp_host(self, host_header: str, settings: dict[str, Any]) -> bool:
+        """校验 MCP 请求 Host 头，防止 DNS Rebinding 攻击本机服务。"""
+        if _is_loopback_host(host_header):
+            return True
+        if _is_trusted_console_host(host_header):
+            return True
+        if settings.get("allow_lan") is True:
+            host_ip = _host_ipv4_literal(host_header)
+            if host_ip is not None and mcp_protocol.client_ip_allowed_for_mcp(str(host_ip), settings):
+                return True
+        return False
+
+    def _is_trusted_mcp_origin(self, origin: str | None, settings: dict[str, Any]) -> bool:
+        if origin is None:
+            return True
+        if not origin or origin != origin.strip() or any(ch in origin for ch in "\r\n\t"):
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(origin)
+        except ValueError:
+            return False
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return False
+        if parsed.path or parsed.query or parsed.fragment:
+            return False
+        return self._is_trusted_mcp_host(parsed.netloc, settings)
+
+    def _authenticate_mcp_request(self) -> tuple[dict[str, Any], str] | None:
+        """校验 MCP 开关、客户端 IP、Host/Origin 防护与 Bearer Token。失败时已写入响应并返回 None。"""
+        try:
+            settings, _overrides = effective_mcp_settings()
+        except Exception as exc:
+            json_response(self, {"error": _redact_mcp_text(str(exc))}, 500, no_store=True)
+            return None
+        if settings.get("enabled") is not True:
+            json_response(self, {"error": "MCP 服务未开启，请在 ProxyBridge 控制台「MCP 服务」页面开启"}, 404, no_store=True)
+            return None
+        client_ip = str(self.client_address[0] if self.client_address else "")
+        if not mcp_protocol.client_ip_allowed_for_mcp(client_ip, settings):
+            json_response(self, {"error": "当前客户端 IP 未被允许访问 MCP 服务"}, 403, no_store=True)
+            return None
+        request_host = self.headers.get("Host") or ""
+        if not self._is_trusted_mcp_host(request_host, settings):
+            json_response(self, {"error": "MCP 请求 Host 不受信任"}, 403, no_store=True)
+            return None
+        if not self._is_trusted_mcp_origin(self.headers.get("Origin"), settings):
+            json_response(self, {"error": "MCP 请求 Origin 不受信任"}, 403, no_store=True)
+            return None
+        auth_header = str(self.headers.get("Authorization") or "")
+        provided_token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+        expected_token = str(settings.get("token") or "")
+        if not mcp_protocol.mcp_tokens_equal(provided_token, expected_token):
+            data = json.dumps({"error": "MCP Bearer Token 缺失或无效"}, ensure_ascii=False).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("WWW-Authenticate", 'Bearer realm="ProxyBridge MCP"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return None
+        return settings, client_ip
+
+    def _send_mcp_json(self, payload: Any, status: int = 200, *, session_id: str = "") -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if session_id:
+            self.send_header(mcp_protocol.MCP_SESSION_HEADER, session_id)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_mcp_post(self) -> None:
+        authed = self._authenticate_mcp_request()
+        if authed is None:
+            return
+        settings, client_ip = authed
+        if self.headers.get_content_type() != "application/json":
+            self._send_mcp_json(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": mcp_protocol.JSONRPC_INVALID_REQUEST, "message": "仅支持 application/json"}},
+                415,
+            )
+            return
+        try:
+            raw_length = self.headers.get("Content-Length")
+            length = int(raw_length) if raw_length is not None else 0
+            if length <= 0 or length > mcp_protocol.MCP_BODY_LIMIT:
+                raise ValueError(f"Content-Length 必须在 1..{mcp_protocol.MCP_BODY_LIMIT} 之间")
+            body = self.rfile.read(length)
+            raw_payload = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_mcp_json(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": mcp_protocol.JSONRPC_PARSE_ERROR, "message": f"JSON 解析失败：{exc}"}},
+                400,
+            )
+            return
+
+        req_session_id = str(self.headers.get(mcp_protocol.MCP_SESSION_HEADER) or "").strip()
+        accept_header = str(self.headers.get("Accept") or "").lower()
+        progress_token = None
+        if isinstance(raw_payload, dict):
+            params_obj = raw_payload.get("params")
+            if isinstance(params_obj, dict):
+                meta_obj = params_obj.get("_meta")
+                if isinstance(meta_obj, dict):
+                    progress_token = meta_obj.get("progressToken")
+
+        # 当客户端请求 progressToken 且接受 text/event-stream 时，使用 Streamable HTTP SSE 实时推送进度帧。
+        use_sse_stream = (
+            "text/event-stream" in accept_header
+            and progress_token is not None
+            and isinstance(raw_payload, dict)
+            and raw_payload.get("method") == "tools/call"
+        )
+        server = get_mcp_server()
+        if use_sse_stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            if req_session_id:
+                self.send_header(mcp_protocol.MCP_SESSION_HEADER, req_session_id)
+            self.end_headers()
+            self.close_connection = True
+            write_lock = threading.Lock()
+
+            def on_progress(progress: float, total: float | None, message: str) -> None:
+                note: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": progress_token,
+                        "progress": progress,
+                        **({"total": total} if total is not None else {}),
+                        **({"message": message} if message else {}),
+                    },
+                }
+                try:
+                    with write_lock:
+                        self.wfile.write(mcp_protocol.format_sse_message(note))
+                        self.wfile.flush()
+                except OSError:
+                    pass
+
+            response, _sid, _status = server.handle_payload(
+                raw_payload,
+                session_id=req_session_id,
+                remote_addr=client_ip,
+                settings=settings,
+                progress_callback=on_progress,
+            )
+            if response is not None:
+                try:
+                    with write_lock:
+                        self.wfile.write(mcp_protocol.format_sse_message(response))
+                        self.wfile.flush()
+                except OSError:
+                    pass
+            return
+
+        response, active_sid, status = server.handle_payload(
+            raw_payload,
+            session_id=req_session_id,
+            remote_addr=client_ip,
+            settings=settings,
+        )
+        if active_sid and active_sid != req_session_id:
+            notify_status_change()
+        if response is None:
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            if active_sid:
+                self.send_header(mcp_protocol.MCP_SESSION_HEADER, active_sid)
+            self.end_headers()
+            return
+        self._send_mcp_json(response, status, session_id=active_sid)
+
+    def handle_mcp_get(self) -> None:
+        authed = self._authenticate_mcp_request()
+        if authed is None:
+            return
+        req_session_id = str(self.headers.get(mcp_protocol.MCP_SESSION_HEADER) or "").strip()
+        server = get_mcp_server()
+        sse_queue = server.attach_sse_queue(req_session_id) if req_session_id else None
+        if sse_queue is None:
+            json_response(self, {"error": "打开 MCP SSE 通道需要有效的 Mcp-Session-Id"}, 400, no_store=True)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.send_header(mcp_protocol.MCP_SESSION_HEADER, req_session_id)
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.wfile.write(b": mcp-stream-open\n\n")
+            self.wfile.flush()
+            while not SHUTTING_DOWN.is_set():
+                try:
+                    item = sse_queue.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                self.wfile.write(mcp_protocol.format_sse_message(item))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+        finally:
+            server.detach_sse_queue(req_session_id, sse_queue)
+
+    def handle_mcp_delete(self) -> None:
+        authed = self._authenticate_mcp_request()
+        if authed is None:
+            return
+        req_session_id = str(self.headers.get(mcp_protocol.MCP_SESSION_HEADER) or "").strip()
+        if not req_session_id:
+            json_response(self, {"error": "缺少 Mcp-Session-Id"}, 400, no_store=True)
+            return
+        disconnected = get_mcp_server().disconnect_session(req_session_id)
+        if not disconnected:
+            json_response(self, {"error": "MCP 会话不存在或已关闭"}, 404, no_store=True)
+            return
+        notify_status_change()
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/mcp":
+            self.handle_mcp_delete()
+            return
+        self.send_error(405)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/mcp":
+            self.handle_mcp_get()
+            return
         if parsed.path.startswith("/pool/") or parsed.path in {"/pool", "/pool/"}:
             self.handle_pool_request(parsed, head_only=False)
             return
@@ -14607,6 +15154,12 @@ class AppHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/pool":
             try:
                 json_response(self, pool_admin_payload(), no_store=True)
+            except Exception as exc:
+                error_response(self, exc, 400)
+            return
+        if parsed.path == "/api/mcp/status":
+            try:
+                json_response(self, mcp_status_payload(include_token=True), no_store=True)
             except Exception as exc:
                 error_response(self, exc, 400)
             return
@@ -14687,7 +15240,11 @@ class AppHandler(BaseHTTPRequestHandler):
         self.serve_static(head_only=True)
 
     def do_POST(self) -> None:
-        if urllib.parse.urlsplit(self.path).path == BROWSER_WINDOW_CLOSED_PATH:
+        parsed_post_path = urllib.parse.urlsplit(self.path).path
+        if parsed_post_path == "/mcp":
+            self.handle_mcp_post()
+            return
+        if parsed_post_path == BROWSER_WINDOW_CLOSED_PATH:
             # 来自浏览器内窗口助手扩展：来源是 chrome-extension://，无法携带管理令牌，
             # 仅凭启动时下发的一次性令牌鉴权；无论结果如何都返回 204，不泄露状态。
             self.handle_browser_window_closed()
@@ -14929,6 +15486,12 @@ class AppHandler(BaseHTTPRequestHandler):
                 result = rotate_pool_token()
                 log_event("代理池 token 已轮换", category="代理")
                 json_response(self, result)
+            elif self.path == "/api/mcp/settings":
+                json_response(self, update_mcp_settings(payload), no_store=True)
+            elif self.path == "/api/mcp/token/rotate":
+                json_response(self, rotate_mcp_token(), no_store=True)
+            elif self.path == "/api/mcp/sessions/disconnect":
+                json_response(self, disconnect_mcp_sessions(payload), no_store=True)
             elif self.path == "/api/pool/feedback":
                 json_response(self, update_pool_member_feedback(payload))
             elif self.path == "/api/pool/exclude":
@@ -15106,6 +15669,16 @@ def _shutdown_once() -> None:
     SHUTTING_DOWN.set()
     notify_status_change()
     SUBSCRIPTION_SCHEDULER_WAKE.set()
+    # 退出时先释放全部 MCP 会话（解除 SSE 阻塞）与本机 CDP 长连接。
+    try:
+        if MCP_SERVER is not None:
+            MCP_SERVER.disconnect_all_sessions()
+    except Exception:
+        pass
+    try:
+        BROWSER_CDP_MANAGER.close_all()
+    except Exception:
+        pass
     with SPEED_TEST_TASK_LOCK:
         for cancel_event in SPEED_TEST_CANCEL_EVENTS.values():
             cancel_event.set()
@@ -15367,6 +15940,22 @@ def parse_cli_args(argv: list[str] | None = None) -> Any:
         action="store_true",
         help="Do not auto-download sing-box/xray on startup",
     )
+    # MCP Stdio 桥接参数：用于仅支持本地 stdio 命令的 MCP 客户端转发至运行中的本机 /mcp 端点。
+    parser.add_argument(
+        "--mcp-stdio",
+        action="store_true",
+        help="以 MCP stdio 桥接模式运行（将 stdin/stdout JSON-RPC 转发至本机运行中的 ProxyBridge /mcp）",
+    )
+    parser.add_argument(
+        "--mcp-url",
+        default="",
+        help="MCP stdio 桥接目标 URL（默认 http://127.0.0.1:<port>/mcp）",
+    )
+    parser.add_argument(
+        "--mcp-token",
+        default="",
+        help="MCP stdio 桥接使用的 Bearer Token（留空时自动读取环境变量 PROXY_BRIDGE_MCP_TOKEN 或本机 state.json）",
+    )
     return parser.parse_args(argv)
 
 
@@ -15377,6 +15966,20 @@ def main(argv: list[str] | None = None) -> None:
         os.environ["PROXY_BRIDGE_WORKDIR"] = str(WORK_ROOT)
     elif os.environ.get("PROXY_BRIDGE_WORKDIR"):
         configure_work_root(os.environ["PROXY_BRIDGE_WORKDIR"])
+
+    if args.mcp_stdio:
+        target_port = safe_int(
+            args.port if args.port is not None else os.environ.get("PROXY_BRIDGE_PORT"),
+            DEFAULT_SERVER_PORT,
+        )
+        endpoint = str(args.mcp_url or "").strip() or f"http://127.0.0.1:{target_port}/mcp"
+        raise SystemExit(
+            mcp_protocol.run_mcp_stdio_bridge(
+                endpoint_url=endpoint,
+                token=str(args.mcp_token or ""),
+                state_path=STATE_PATH,
+            )
+        )
 
     if docker_mode():
         # 端口范围配错时立即退出并说明原因；否则容器显示健康，控制台却只有 500 和空列表。

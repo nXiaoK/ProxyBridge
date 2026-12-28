@@ -99,6 +99,9 @@ Web 前端
 | `app.py` | 主后端、协议解析、HTTP API、核心与代理生命周期、浏览器、日志、诊断 |
 | `remote_browser.py` | 主服务到内部 Browser Broker 的带 Bearer token 客户端 |
 | `browser_fingerprint.py` | 浏览器记录的指纹配置校验、启动参数拼接、时区语言选择、Cookie 格式转换、CRX 解析与仅连 127.0.0.1 的 CDP WebSocket 客户端（纯逻辑，不读写状态） |
+| `browser_cdp_controller.py` | 持久多路复用 CDP 客户端与 Computer Use 控制引擎（隔离世界快照/ref 定位、1:1 HiDPI 截图、鼠标/键盘/滚轮/弹窗与 URL 安全护栏） |
+| `mcp_protocol.py` | 纯标准库 MCP JSON-RPC 2.0 / Streamable HTTP / SSE 协议引擎、配置规范化、会话与审计管理，以及 `--mcp-stdio` 桥接器 |
+| `mcp_tools.py` | ProxyBridge 节点、浏览器生命周期与 Computer Use 工具及 Resources 适配层 |
 | `browser_broker.py` | Docker Engine 客户端、远程浏览器 worker 创建/查询/销毁与端口分配 |
 | `webdav_sync.py` | WebDAV 客户端、同步引擎、Profile 打包、校验、加密和 LWW 应用 |
 | `app_payload.py` | 外壳与载荷共用的后端启动器：选择数据目录中已安装的后端载荷、确认与失败回退（仅标准库，兼容 Python 3.10） |
@@ -745,6 +748,7 @@ http://127.0.0.1:8787/#token=...
 |---|---|
 | `GET /api/status` | 主状态快照：功能、核心、订阅、节点、Bridge、测速、日志摘要、设置和同步 |
 | `GET /api/pool` | 控制台代理池视图和链接 |
+| `GET /api/mcp/status` | 控制台 MCP 服务配置、令牌、客户端接入模板、活跃会话与调用审计 |
 | `GET /api/network/clients` | 当前代理客户端列表 |
 | `GET /api/sync/status` | WebDAV 公共设置和 OpenSSL 能力 |
 | `GET /api/speed-test/tasks` | 批量测速任务 |
@@ -771,6 +775,7 @@ http://127.0.0.1:8787/#token=...
 | 指纹内核版本 | `/api/browser/kernels/releases`、`default`、`delete` |
 | 日志 | `/api/logs/clear`、`/api/system/logs/clear` |
 | 代理池 | `/api/pool/token/rotate`、`feedback`、`exclude` |
+| MCP 服务 | `/api/mcp/settings`、`/api/mcp/token/rotate`、`/api/mcp/sessions/disconnect` |
 | 客户端 | `/api/network/clients/kick` |
 | WebDAV | `/api/sync/settings`、`test`、`push`、`pull`、`check` |
 | 其他 | `/api/clipboard` |
@@ -784,6 +789,27 @@ http://127.0.0.1:8787/#token=...
 | `/pool/{token}/get` | 按策略选择一个成员 |
 
 消费端路由使用 loopback Host + path token，不要求控制台 Origin，也不会将正常空池轮询写成系统错误日志。
+
+### 17.4.1 MCP 消费端与本地配置（默认关闭）
+
+| 路由 / 入口 | 说明 |
+|---|---|
+| `POST /mcp` | MCP Streamable HTTP（JSON-RPC 2.0 + 可选 SSE 进度流），需 `Authorization: Bearer <token>` |
+| `GET /mcp` | 按 `Mcp-Session-Id` 建立服务端到客户端 SSE 通知流 |
+| `DELETE /mcp` | 主动断开指定 MCP 会话 |
+| `python3 app.py --mcp-stdio` | Stdio 桥接入口：将本地 stdio JSON-RPC 转发至运行中的本机 `/mcp` 端点 |
+
+- 持久化配置位于 `state.json` 的 `settings.mcp`（设备本地安全配置，不写入 WebDAV 同步）：
+  - `enabled`：总开关，默认 `false`；关闭时 `/mcp` 返回 `404`。
+  - `token`：独立 Bearer Token，首次开启自动生成，支持轮换并即时断开旧会话。
+  - `allow_lan` / `allowed_cidrs`：默认仅允许本机回环；开启局域网访问时按白名单 IP/CIDR 放行。
+  - `permissions`：细粒度权限开关（`read`、`browser_lifecycle`、`browser_interact` 默认开启；高危项 `browser_delete`、`browser_cookies`、`browser_eval` 默认关闭）。
+  - `max_sessions`：最大活跃 MCP 会话数（1–32，默认 8）。
+  - `default_enable_cdp`：通过 MCP 创建/启动本机浏览器时是否默认开启 CDP（默认 `true`）。
+  - `auto_screenshot_on_action`：交互工具未显式指定 `include_screenshot` 时是否自动附带截图（默认 `false`）。
+- 可选环境变量覆盖：
+  - `PROXY_BRIDGE_MCP_ENABLED`：`1/true` 强制开启，`0/false` 强制关闭。
+  - `PROXY_BRIDGE_MCP_TOKEN`：预设固定 Bearer Token（24–256 位 URL 安全字符），设置后控制台不可轮换。
 
 ### 17.5 新增 API 的规范
 

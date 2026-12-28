@@ -22,6 +22,9 @@ python3 -m PyInstaller \
   --add-data "webdav_sync.py:." \
   --add-data "remote_browser.py:." \
   --add-data "browser_fingerprint.py:." \
+  --add-data "browser_cdp_controller.py:." \
+  --add-data "mcp_protocol.py:." \
+  --add-data "mcp_tools.py:." \
   --add-data "VERSION:." \
   --add-data "proxybridge_version.py:." \
   --add-data "app_payload.py:." \
@@ -32,6 +35,9 @@ python3 -m PyInstaller \
   --hidden-import webdav_sync \
   --hidden-import remote_browser \
   --hidden-import browser_fingerprint \
+  --hidden-import browser_cdp_controller \
+  --hidden-import mcp_protocol \
+  --hidden-import mcp_tools \
   --hidden-import proxybridge_version \
   --hidden-import app_payload \
   --hidden-import app_update \

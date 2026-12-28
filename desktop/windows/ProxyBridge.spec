@@ -21,6 +21,10 @@ datas = [
     (str(root / "remote_browser.py"), "."),
     # 指纹浏览器配置、Cookie 格式与 CDP 客户端模块，由主模块静态导入。
     (str(root / "browser_fingerprint.py"), "."),
+    # MCP 服务协议、工具适配与原生 CDP Computer Use 控制模块。
+    (str(root / "browser_cdp_controller.py"), "."),
+    (str(root / "mcp_protocol.py"), "."),
+    (str(root / "mcp_tools.py"), "."),
     (str(root / "static"), "static"),
     (str(root / "desktop"), "desktop"),
 ]
@@ -34,6 +38,9 @@ hiddenimports = [
     # PyInstaller 的隐藏导入用于收集远程浏览器客户端，不会在桌面模式启用 Docker worker。
     "remote_browser",
     "browser_fingerprint",
+    "browser_cdp_controller",
+    "mcp_protocol",
+    "mcp_tools",
     "desktop",
     "desktop.tray_host",
     "desktop.autostart",
