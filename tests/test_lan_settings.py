@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import threading
+import time
 import unittest
 from email.message import Message
 from pathlib import Path
@@ -212,6 +214,27 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING> mtu 4000
             addresses = app._discover_lan_ipv4_addresses()
 
         self.assertEqual(addresses, ["192.168.10.184", "10.211.55.2"])
+
+    def test_lan_address_discovery_bounds_slow_hostname_dns_lookup(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_getaddrinfo(*_args, **_kwargs):
+            release.wait(timeout=5.0)
+            return []
+
+        started = time.monotonic()
+        with (
+            mock.patch.object(app, "LAN_HOSTNAME_LOOKUP_TIMEOUT", 0.1),
+            mock.patch.object(app.sys, "platform", "linux"),
+            mock.patch.object(app.socket, "socket", side_effect=OSError("no route probe")),
+            mock.patch.object(app.socket, "getaddrinfo", side_effect=slow_getaddrinfo),
+        ):
+            addresses = app._discover_lan_ipv4_addresses()
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(addresses, [])
+        self.assertLess(elapsed, 1.0)
 
     def test_port_availability_check_does_not_enable_address_reuse(self) -> None:
         context_socket = mock.MagicMock()

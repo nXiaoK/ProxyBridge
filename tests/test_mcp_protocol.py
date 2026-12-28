@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -208,6 +209,9 @@ class McpHttpIntegrationTests(unittest.TestCase):
         app.ensure_dirs()
         app.MCP_SERVER = None
         app.save_state(app.empty_state())
+        self._lan_patch = mock.patch.object(app, "lan_ipv4_addresses", return_value=[])
+        self._lan_patch.start()
+        self.addCleanup(self._lan_patch.stop)
 
         self.server = app.ProxyBridgeHTTPServer(("127.0.0.1", 0), app.AppHandler)
         self.port = self.server.server_address[1]

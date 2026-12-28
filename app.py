@@ -4852,6 +4852,32 @@ def kick_proxy_client(client_id: str) -> dict[str, Any]:
     return {"ok": True, "id": str(item.get("id") or client_id)}
 
 
+LAN_HOSTNAME_LOOKUP_TIMEOUT = 1.0
+
+
+def _resolve_hostname_ipv4_infos(timeout: float | None = None) -> list[Any]:
+    """带超时限制解析本机主机名 IPv4，避免 macOS mDNS/DNS 超时阻塞 35 秒。"""
+    effective_timeout = LAN_HOSTNAME_LOOKUP_TIMEOUT if timeout is None else timeout
+    hostname = socket.gethostname()
+    result: list[Any] = []
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            infos = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)
+            result.extend(infos)
+        except OSError:
+            pass
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=worker, name="lan-hostname-lookup", daemon=True)
+    thread.start()
+    if done.wait(timeout=max(0.05, float(effective_timeout))):
+        return result
+    return []
+
+
 def _discover_lan_ipv4_addresses() -> list[str]:
     """Return usable IPv4 addresses, preferring the interface used by the default route.
 
@@ -4897,11 +4923,8 @@ def _discover_lan_ipv4_addresses() -> list[str]:
                 add(probe.getsockname()[0])
         except OSError:
             continue
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
-            add(info[4][0])
-    except OSError:
-        pass
+    for info in _resolve_hostname_ipv4_infos():
+        add(info[4][0])
     return candidates
 
 
@@ -4912,7 +4935,8 @@ def lan_ipv4_addresses(force_refresh: bool = False) -> list[str]:
         if not force_refresh and now - checked_at < LAN_ADDRESS_CACHE_TTL:
             return list(LAN_ADDRESS_CACHE.get("addresses") or [])
         addresses = _discover_lan_ipv4_addresses()
-        LAN_ADDRESS_CACHE.update({"addresses": list(addresses), "checked_at": now})
+        # 使用发现完成后的时间戳写入缓存，避免耗时查询导致 TTL 刚写入就立即过期。
+        LAN_ADDRESS_CACHE.update({"addresses": list(addresses), "checked_at": time.monotonic()})
         return addresses
 
 
@@ -5006,10 +5030,13 @@ def status_payload() -> dict[str, Any]:
     remote_sessions, remote_error = (
         remote_browser_sessions() if remote_enabled else ({}, "")
     )
+    # 网卡/主机名发现属于系统 I/O，必须在 SHUTDOWN_LOCK 之外执行，防止阻塞并发管理接口。
+    lan_addresses = [] if docker_mode() else lan_ipv4_addresses()
     with SHUTDOWN_LOCK:
         return _status_payload(
             remote_sessions_snapshot=remote_sessions,
             remote_error_snapshot=remote_error,
+            lan_addresses_snapshot=lan_addresses,
         )
 
 
@@ -5017,6 +5044,7 @@ def _status_payload(
     *,
     remote_sessions_snapshot: Any = REMOTE_BROWSER_SESSIONS_UNSET,
     remote_error_snapshot: str = "",
+    lan_addresses_snapshot: list[str] | None = None,
 ) -> dict[str, Any]:
     synchronize_process_state()
     browser_enabled = browser_feature_enabled()
@@ -5042,7 +5070,11 @@ def _status_payload(
         ),
         "error": remote_error,
     }
-    lan_addresses = [] if docker_enabled else lan_ipv4_addresses()
+    lan_addresses = (
+        []
+        if docker_enabled
+        else (list(lan_addresses_snapshot) if lan_addresses_snapshot is not None else lan_ipv4_addresses())
+    )
     system_entries = system_log_entries()
     recent_errors = [item for item in system_entries
                      if item.get("level") == "error" and float(item.get("ts") or 0) >= time.time() - 86400]
