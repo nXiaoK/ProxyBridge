@@ -23,14 +23,15 @@ class FingerprintConfigTests(unittest.TestCase):
         self.assertEqual(recommended["brand"], "Chrome")
         self.assertEqual(recommended["timezone_mode"], "exit_ip")
         self.assertEqual(recommended["language_mode"], "exit_ip")
-        self.assertEqual(recommended["geolocation"], "block")
+        self.assertEqual(recommended["geolocation"], "ask")
         self.assertEqual(recommended["webrtc_policy"], "disable_non_proxied_udp")
         changed = {key for key in legacy if legacy[key] != recommended[key]}
-        self.assertEqual(changed, {"brand", "timezone_mode", "language_mode", "geolocation"})
-        # macOS：语言默认跟随系统避免 ICU/Intl 撕裂，同时默认关闭 font、canvas、gpu 三项伪装。
+        self.assertEqual(changed, {"brand", "timezone_mode", "language_mode"})
+        # macOS：语言默认跟随系统避免 ICU/Intl 撕裂，同时默认关闭全部 5 项会引入可检测破绽的伪装。
         mac = bf.recommended_fingerprint_config("macos")
         self.assertEqual(mac["language_mode"], "system")
-        self.assertEqual(mac["disable_spoofing"], ["font", "canvas", "gpu"])
+        self.assertEqual(mac["geolocation"], "ask")
+        self.assertEqual(mac["disable_spoofing"], ["font", "audio", "canvas", "clientrects", "gpu"])
         self.assertEqual(bf.recommended_fingerprint_config("linux")["language_mode"], "exit_ip")
 
     def test_strict_patch_validation_merges_and_rejects_invalid_values(self) -> None:

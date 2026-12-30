@@ -35,11 +35,19 @@ LOCALE_MODES = ("region", "exit_ip", "custom")
 # 语言另有 system：不传 --lang/--accept-lang，界面语言、navigator.language 与 Intl 区域都跟随系统。
 # macOS 版 Chromium 的 Intl 区域只认系统语言，改成其他语言会出现可被检测的不一致。
 LANGUAGE_MODES = ("system", *LOCALE_MODES)
-# macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 等检测站判定为 masking；
-# 148+ 内核在 macOS 上还会按种子伪造 GPU（如 Apple M2/M4），与真实 MacBook 屏幕分辨率及宿主核心数矛盾，
-# 因此 macOS 检测友好预设同时关闭 font、canvas、gpu 三项伪装（按 SPOOFING_SWITCHES 顺序排列）。
-MACOS_DETECTION_FRIENDLY_DISABLED = ("font", "canvas", "gpu")
-# 地理位置默认权限：block 写入 Profile 默认禁止；ask 保持 Chromium 默认询问。
+# macOS 上各项内核噪点伪装在深度检测中均会留下明确破绽：
+# - font / canvas：会被 Pixelscan 等检测站识别为 masking；
+# - gpu：148+ 内核在 macOS 上按种子伪造 GPU（如 Apple M2/M4），易与真实 Mac 屏幕分辨率及宿主核心数矛盾；
+# - audio：实测内核通过微调浮点采样率实现音频噪声，会使 OfflineAudioContext(1,5000,44100) 返回
+#   非整数采样率 44099.99609375 Hz 及 BiquadFilterNode.frequency.maxValue=22049.998046875 等物理不可能值；
+# - clientrects：实测会给固定整数 CSS 盒子注入约 ±0.0009px（无法被 1/dpr 整除）的亚像素偏移，易被 DOMRect 脚本识破。
+# 因此 macOS 检测友好预设默认关闭全部 5 项（按 SPOOFING_SWITCHES 顺序排列），优先保证「零篡改痕迹」；
+# 若同一台 Mac 上需要多账号强隔离防关联，可按需在配置中重新开启 audio 或 clientrects。
+MACOS_DETECTION_FRIENDLY_DISABLED = ("font", "audio", "canvas", "clientrects", "gpu")
+# 地理位置默认权限：
+# - ask（默认推荐）：保持 Chromium 原生询问状态（navigator.permissions 返回 prompt），用户不点允许即不会暴露真实位置，
+#   同时避免被 Pixelscan 标记「Geo API check was blocked」；
+# - block：写入 Profile 默认禁止（content setting = 2），所有网站首次访问即直接读到 geolocation=denied。
 GEOLOCATION_MODES = ("ask", "block")
 # WebRTC IP 处理策略（对应 Chromium --webrtc-ip-handling-policy 开关）：
 # - disable_non_proxied_udp（默认）：禁用非代理 UDP，防止通过 STUN 泄漏真实公网/局域网 IP；
@@ -109,14 +117,17 @@ def legacy_fingerprint_config() -> dict[str, Any]:
 
 
 def recommended_fingerprint_config(host_platform: str = "") -> dict[str, Any]:
-    """新记录默认值：Chrome 品牌、按出口 IP 匹配时区、默认禁止地理定位与 WebRTC 非代理 UDP。
+    """新记录默认值：Chrome 品牌、按出口 IP 匹配时区、地理定位默认询问、WebRTC 默认禁止非代理 UDP。
 
-    host_platform 为 macos 时：
-    1. 语言来源默认改为 system（跟随系统）：实测 macOS 版 Chromium 的 ICU/Intl 区域只认 Cocoa 系统语言
-       （LANG/LC_ALL 无效，-AppleLanguages 会被 Chromium 当作启动 URL 打开异常标签页），
-       改传 --lang 会导致 navigator.language 与 Intl 出现高置信语言撕裂。
-    2. 默认关闭 font、canvas、gpu 三项伪装：Canvas/字体噪声会被 Pixelscan 判定为 masking，
-       148+ 内核的 GPU 伪装（Apple M2/M4）又会与真实 Mac 屏幕分辨率及宿主核心数矛盾。
+    - geolocation 默认改为 ask（询问）：真实 Chrome 在首次访问站点时返回 prompt 而非全局 denied，
+      不点击弹窗允许同样不会暴露真实位置，但可避免 Pixelscan 等检测站提示「Geo API check was blocked」。
+    - host_platform 为 macos 时：
+      1. 语言来源默认改为 system（跟随系统）：实测 macOS 版 Chromium 的 ICU/Intl 区域只认 Cocoa 系统语言
+         （LANG/LC_ALL 无效，-AppleLanguages 会被 Chromium 当作启动 URL 打开异常标签页），
+         改传 --lang 会导致 navigator.language 与 Intl 出现高置信语言撕裂。
+      2. 默认关闭 font、audio、canvas、clientrects、gpu 五项伪装：同时消除 Canvas/字体 masking、
+         GPU 与真实 Mac 屏幕/核数冲突、OfflineAudioContext 非整数采样率（44099.996 Hz）以及
+         DOMRect 固定亚像素偏移（约 ±0.0009px）四类可检测破绽。
     """
     config = legacy_fingerprint_config()
     config.update(
@@ -124,7 +135,7 @@ def recommended_fingerprint_config(host_platform: str = "") -> dict[str, Any]:
             "brand": "Chrome",
             "timezone_mode": "exit_ip",
             "language_mode": "system" if host_platform == "macos" else "exit_ip",
-            "geolocation": "block",
+            "geolocation": "ask",
             "webrtc_policy": "disable_non_proxied_udp",
         }
     )

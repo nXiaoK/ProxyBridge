@@ -129,8 +129,13 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         state = app.empty_state()
         state["nodes"] = [{"id": "node-us", "name": "US East", "region": "美国", "protocol": "vless"}]
         new_record = app.create_browser_instance_record(state, "node-us")
+        blocked_record = app.create_browser_instance_record(
+            state,
+            "node-us",
+            {"fingerprint": {**app.browser_fingerprint.recommended_fingerprint_config("linux"), "geolocation": "block"}},
+        )
         legacy_record = {"id": "legacy-record", "node_id": "node-us", "name": "旧记录", "fingerprint_seed": 1234, "status": "stopped"}
-        state["browser_instances"] = [new_record, legacy_record]
+        state["browser_instances"] = [new_record, blocked_record, legacy_record]
         app.save_state(state)
         saved = {item["id"]: item for item in app.load_state()["browser_instances"]}
         self.assertEqual(saved["legacy-record"]["fingerprint"], app.browser_fingerprint.legacy_fingerprint_config())
@@ -150,7 +155,12 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         self.assertEqual(record["runtime_kernel"], "150.0.7871.186")
         self.assertEqual(record["runtime_locale"]["timezone_source"], "exit_ip")
         prefs = json.loads((Path(record["profile_path"]) / "Default" / "Preferences").read_text(encoding="utf-8"))
-        self.assertEqual(prefs["profile"]["default_content_setting_values"]["geolocation"], 2)
+        self.assertNotIn("geolocation", prefs.get("profile", {}).get("default_content_setting_values", {}))
+        # 显式设置为 block 时仍会写入 geolocation=2。
+        self.launch(blocked_record["id"], lambda _port: exit_info)
+        blocked = next(item for item in app.load_state()["browser_instances"] if item["id"] == blocked_record["id"])
+        prefs_blocked = json.loads((Path(blocked["profile_path"]) / "Default" / "Preferences").read_text(encoding="utf-8"))
+        self.assertEqual(prefs_blocked["profile"]["default_content_setting_values"]["geolocation"], 2)
 
         legacy_command = self.launch("legacy-record", lambda _port: exit_info)
         self.assertEqual(self.lookup_calls, 0)
@@ -272,7 +282,8 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
             app.save_state(state)
             command = self.launch(record["id"], lambda _port: {"ip": "1.1.1.1", "region_code": "US", "timezone": "America/Chicago"})
         self.assertEqual(record["fingerprint"]["language_mode"], "system")
-        self.assertIn("--disable-spoofing=font,canvas,gpu", command)
+        self.assertEqual(record["fingerprint"]["geolocation"], "ask")
+        self.assertIn("--disable-spoofing=font,audio,canvas,clientrects,gpu", command)
         self.assertIn("--fingerprint-brand=Chrome", command)
         self.assertIn("--fingerprint-brand-version=150.0.7871.186", command)
         self.assertIn("--timezone=America/Chicago", command)

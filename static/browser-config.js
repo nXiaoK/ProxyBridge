@@ -28,17 +28,20 @@
   // 语言另有「跟随系统」：macOS 版 Chromium 的 Intl 区域只认系统语言，改成其他语言会被检测站识破。
   const LANGUAGE_MODE_OPTIONS = [["system", "跟随系统"], ...LOCALE_MODE_OPTIONS];
   // 批量修改「关闭伪装项」的预设；
-  // macOS 上 148+ 内核默认伪造 GPU（如 Apple M2/M4），易与真实 Mac 屏幕及核心数矛盾，推荐同时关闭 font/canvas/gpu。
+  // macOS 上除 font/canvas/gpu 外，audio 会导致非整数采样率（如 44099.996 Hz），
+  // clientrects 会注入约 0.0009px 的固定亚像素偏移，单号/少号推荐 5 项全关以消除篡改痕迹。
   const SPOOFING_PRESET_OPTIONS = [
-    ["font,canvas,gpu", "关闭字体、Canvas 与 GPU 伪装（macOS 检测友好）"],
+    ["font,audio,canvas,clientrects,gpu", "全部关闭（macOS 零噪点检测友好，推荐）"],
+    ["font,canvas,gpu", "仅关闭字体、Canvas 与 GPU（保留音频与 ClientRects 种子差异）"],
     ["canvas,font", "关闭 Canvas 与字体伪装（通用检测友好）"],
     ["none", "全部伪装开启"],
   ];
   const DETECTION_FRIENDLY_DISABLED = ["canvas", "font"];
-  const MACOS_DETECTION_FRIENDLY_DISABLED = ["font", "canvas", "gpu"];
+  const MACOS_DETECTION_FRIENDLY_DISABLED = ["font", "audio", "canvas", "clientrects", "gpu"];
+  // 地理位置权限默认使用「询问」，避免向所有网站提前暴露 geolocation=denied。
   const GEOLOCATION_OPTIONS = [
-    ["block", "禁止"],
-    ["ask", "询问"],
+    ["ask", "询问（推荐，避免暴露全局禁用）"],
+    ["block", "全局禁止（可能被检测站提示定位被拦截）"],
   ];
   // WebRTC IP 处理策略（对应 --webrtc-ip-handling-policy）：默认禁用非代理 UDP 以防 STUN 泄漏真实 IP。
   const WEBRTC_POLICY_OPTIONS = [
@@ -116,6 +119,7 @@
     const platform = String(fp.platform || "auto").toLowerCase();
     const effectivePlatform = platform === "auto" || platform === KEEP ? runtimePlatform : platform;
     const languageMode = String(fp.language_mode || "").toLowerCase();
+    const geolocation = String(fp.geolocation || "").toLowerCase();
     const webrtcPolicy = String(fp.webrtc_policy || "disable_non_proxied_udp").toLowerCase();
     const disabled = new Set(Array.isArray(fp.disable_spoofing) ? fp.disable_spoofing.map((item) => String(item).toLowerCase()) : []);
     const kernelMajor = parseMajorVersion(kernelVersion);
@@ -148,6 +152,32 @@
         message: "148+ 内核在 macOS 上默认按种子伪造 GPU（如 Apple M2/M4），易与真实 Mac 屏幕分辨率及 CPU 核心数矛盾，建议关闭「WebGL / GPU」伪装。",
       });
     }
+    if (
+      !remoteBrowser
+      && runtimePlatform === "macos"
+      && effectivePlatform === "macos"
+      && Array.isArray(fp.disable_spoofing)
+      && !disabled.has("audio")
+    ) {
+      warnings.push({
+        level: "medium",
+        code: "audio_spoofing_artifact",
+        message: "开启 Audio 伪装会使 OfflineAudioContext 出现非整数采样率（如 44099.996 Hz）等异常，若追求零篡改痕迹建议关闭「Audio」伪装（多号防关联可按需保留）。",
+      });
+    }
+    if (
+      !remoteBrowser
+      && runtimePlatform === "macos"
+      && effectivePlatform === "macos"
+      && Array.isArray(fp.disable_spoofing)
+      && !disabled.has("clientrects")
+    ) {
+      warnings.push({
+        level: "medium",
+        code: "clientrects_spoofing_artifact",
+        message: "开启 ClientRects 伪装会给固定整数布局注入约 0.0009px 的亚像素偏移，易被 DOMRect 脚本识别，若追求零篡改痕迹建议关闭「ClientRects」伪装。",
+      });
+    }
     if (runtimePlatform && platform && platform !== "auto" && platform !== KEEP && platform !== runtimePlatform) {
       warnings.push({
         level: "medium",
@@ -160,6 +190,13 @@
         level: "medium",
         code: "webrtc_leak_risk",
         message: "放宽 WebRTC 策略后，普通 SOCKS5 代理下的 STUN 请求可能绕过代理泄漏真实公网 IP，仅建议在全局 TUN/VPN 下使用。",
+      });
+    }
+    if (geolocation === "block") {
+      warnings.push({
+        level: "low",
+        code: "geolocation_blocked",
+        message: "全局禁止地理定位会让所有网站直接读到 geolocation=denied（Pixelscan 会提示 Geo API check was blocked）；改为「询问」既符合真实 Chrome 默认行为，不点击允许也不会暴露位置。",
       });
     }
     const brand = String(fp.brand || "");

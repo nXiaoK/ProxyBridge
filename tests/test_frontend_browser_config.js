@@ -51,7 +51,8 @@ test("batch payload omits keep values and unchecked text fields", () => {
   assert.deepEqual(payload, { group: "", fingerprint: { brand: "Edge", language_mode: "region" }, cdp_enabled: false });
   assert.deepEqual(browserConfig.buildConfigPayload({ platform: KEEP, kernel_version: KEEP, cdp_enabled: KEEP, spoofing_preset: KEEP }, { batch: true }), {});
   assert.deepEqual(browserConfig.buildConfigPayload({ spoofing_preset: "canvas,font", language_mode: "system" }, { batch: true }).fingerprint, { language_mode: "system", disable_spoofing: ["canvas", "font"] });
-  assert.deepEqual(browserConfig.buildConfigPayload({ spoofing_preset: "font,canvas,gpu", language_mode: "system", webrtc_policy: "default" }, { batch: true }).fingerprint, { language_mode: "system", webrtc_policy: "default", disable_spoofing: ["font", "canvas", "gpu"] });
+  assert.deepEqual(browserConfig.buildConfigPayload({ spoofing_preset: "font,audio,canvas,clientrects,gpu", language_mode: "system", webrtc_policy: "default" }, { batch: true }).fingerprint, { language_mode: "system", webrtc_policy: "default", disable_spoofing: ["font", "audio", "canvas", "clientrects", "gpu"] });
+  assert.deepEqual(browserConfig.buildConfigPayload({ spoofing_preset: "font,canvas,gpu" }, { batch: true }).fingerprint, { disable_spoofing: ["font", "canvas", "gpu"] });
   assert.deepEqual(browserConfig.buildConfigPayload({ spoofing_preset: "none" }, { batch: true }).fingerprint, { disable_spoofing: [] });
 });
 
@@ -87,10 +88,10 @@ test("fingerprint summary and labels", () => {
   assert.equal(browserConfig.localeSourceLabel("region_fallback"), "节点地区（出口查询失败）");
   assert.equal(browserConfig.cookieFileName({ label: "店铺 A/B" }, "netscape"), "店铺-A-B-cookies.txt");
   assert.ok(browserConfig.HARDWARE_OPTIONS.some(([value]) => value === "14"));
-  assert.deepEqual(browserConfig.MACOS_DETECTION_FRIENDLY_DISABLED, ["font", "canvas", "gpu"]);
+  assert.deepEqual(browserConfig.MACOS_DETECTION_FRIENDLY_DISABLED, ["font", "audio", "canvas", "clientrects", "gpu"]);
 });
 
-test("fingerprint conflict analyzer detects macOS Intl, seed deviceMemory, GPU, WebRTC and Chrome major mismatches", () => {
+test("fingerprint conflict analyzer detects macOS Intl, seed deviceMemory, GPU/Audio/ClientRects, WebRTC, geolocation and Chrome major mismatches", () => {
   assert.equal(browserConfig.isDeviceMemoryCompliantSeed(389916828), true);
   assert.equal(browserConfig.isDeviceMemoryCompliantSeed(389916827), false);
 
@@ -100,6 +101,7 @@ test("fingerprint conflict analyzer detects macOS Intl, seed deviceMemory, GPU, 
       brand: "Chrome",
       brand_version: "147.0.0.0",
       language_mode: "exit_ip",
+      geolocation: "block",
       webrtc_policy: "default_public_interface_only",
       disable_spoofing: ["canvas", "font"],
     },
@@ -110,7 +112,16 @@ test("fingerprint conflict analyzer detects macOS Intl, seed deviceMemory, GPU, 
   });
   assert.deepEqual(
     risky.map((item) => item.code),
-    ["macos_intl_mismatch", "device_memory_seed", "macos_gpu_mismatch", "webrtc_leak_risk", "chrome_brand_version_mismatch"],
+    [
+      "macos_intl_mismatch",
+      "device_memory_seed",
+      "macos_gpu_mismatch",
+      "audio_spoofing_artifact",
+      "clientrects_spoofing_artifact",
+      "webrtc_leak_risk",
+      "geolocation_blocked",
+      "chrome_brand_version_mismatch",
+    ],
   );
 
   const clean = browserConfig.analyzeFingerprintWarnings({
@@ -119,8 +130,9 @@ test("fingerprint conflict analyzer detects macOS Intl, seed deviceMemory, GPU, 
       brand: "Chrome",
       brand_version: "",
       language_mode: "system",
+      geolocation: "ask",
       webrtc_policy: "disable_non_proxied_udp",
-      disable_spoofing: ["font", "canvas", "gpu"],
+      disable_spoofing: ["font", "audio", "canvas", "clientrects", "gpu"],
     },
     seed: 389916828,
     kernelVersion: "148.0.7778.215",
@@ -128,4 +140,37 @@ test("fingerprint conflict analyzer detects macOS Intl, seed deviceMemory, GPU, 
     remoteBrowser: false,
   });
   assert.deepEqual(clean, []);
+
+  const linuxClean = browserConfig.analyzeFingerprintWarnings({
+    fingerprint: {
+      platform: "auto",
+      brand: "Chrome",
+      brand_version: "",
+      language_mode: "exit_ip",
+      geolocation: "ask",
+      webrtc_policy: "disable_non_proxied_udp",
+      disable_spoofing: [],
+    },
+    seed: 389916828,
+    kernelVersion: "148.0.7778.215",
+    hostPlatform: "linux",
+    remoteBrowser: false,
+  });
+  assert.deepEqual(linuxClean, []);
+
+  const linuxGeoBlocked = browserConfig.analyzeFingerprintWarnings({
+    fingerprint: {
+      platform: "auto",
+      brand: "Chrome",
+      language_mode: "exit_ip",
+      geolocation: "block",
+      webrtc_policy: "disable_non_proxied_udp",
+      disable_spoofing: [],
+    },
+    seed: 389916828,
+    kernelVersion: "148.0.7778.215",
+    hostPlatform: "linux",
+    remoteBrowser: false,
+  });
+  assert.deepEqual(linuxGeoBlocked.map((item) => item.code), ["geolocation_blocked"]);
 });

@@ -169,9 +169,9 @@ outputs/ProxyBridgeMenuBar.app
 | 操作系统 | `跟随系统`（本机为宿主系统，Docker worker 为 Linux）或 Windows / macOS / Linux。与真实系统不同的平台仍使用真实系统的字体，可能被识别为不一致。 |
 | 浏览器品牌 | Chrome（新记录默认）、Edge、Opera、Vivaldi 或 Chromium（内核默认）；品牌为 Chrome 且品牌版本留空时，启动自动补齐当前运行内核的完整四段版本号（如 `148.0.7778.215`），确保 UA-CH 与内核一致。 |
 | CPU 核心数 / 平台版本 / 窗口尺寸 | 留空或「随种子」时由内核决定（macOS 新建记录默认跟随本机核心数，支持 Apple Silicon 常见的 11/14/18 核等）；窗口尺寸格式为 `宽x高`。 |
-| 关闭伪装项 | Canvas、Audio、字体、ClientRects、WebGL/GPU，需要内核 144 及以上。实测 macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 判定为「Masking detected」，且 148+ 的 GPU 伪装（Apple M2/M4）易与真实 Mac 屏幕分辨率及宿主核心数矛盾，因此 macOS 新建记录默认关闭 `font`、`canvas`、`gpu` 三项；音频、ClientRects 等仍按种子区分。配置弹窗中的「一键应用检测友好设置」与批量配置可把已有记录改成该组合。 |
+| 关闭伪装项 | Canvas、Audio、字体、ClientRects、WebGL/GPU，需要内核 144 及以上。实测 macOS 上除 Canvas/字体会被 Pixelscan 判定为「Masking detected」、148+ GPU 伪装易与真实 Mac 屏幕及核心数矛盾外，Audio 伪装会产生非整数采样率（`44099.99609375` Hz），ClientRects 会给固定整数布局注入约 `±0.0009px` 固定亚像素偏移；因此 macOS 新建记录默认关闭 `font`、`audio`、`canvas`、`clientrects`、`gpu` 全部 5 项以追求零篡改痕迹（多号防关联可按需重新开启 `audio` 或 `clientrects`）。配置弹窗中的「一键应用检测友好设置」与批量配置可把已有记录改成该组合。 |
 | 时区 / 语言来源 | 时区默认 `按出口 IP`：启动前经该节点代理访问 `ipwho.is` 查询出口时区与国家，结果按节点缓存 10 分钟，查询失败时回退到节点地区；`按节点地区`：使用节点名识别的地区表；`自定义`：手动填写 IANA 时区、语言与 Accept-Language。语言另有 `跟随系统`：不传语言参数，界面语言、`navigator.language`、`Intl` 区域与 Accept-Language 都使用系统设置。macOS 版 Chromium 的 `Intl` 区域与日期格式只跟随系统语言，因此 macOS 新建记录默认使用「跟随系统」（Windows / Linux 仍默认按出口 IP），并在配置弹窗提供冲突实时提醒。 |
-| 地理位置权限 | `禁止`（新记录默认）写入 Profile 默认权限，避免系统 / Wi-Fi 定位绕过代理暴露真实位置；`询问` 保持 Chromium 默认行为。 |
+| 地理位置权限 | `询问`（新记录默认）保持 Chromium 原生询问状态（`navigator.permissions` 返回 `prompt`），不点击允许不会暴露真实位置且不会触发 Pixelscan 的「Geo API check was blocked」提示；`全局禁止` 写入 Profile 默认禁止（`denied`）。 |
 | WebRTC 策略 | 默认 `禁止非代理 UDP`（`--webrtc-ip-handling-policy=disable_non_proxied_udp`），防止 STUN 绕过代理泄漏真实 IP；另可选 `default_public_interface_only` 或 `default`（仅建议在全局 TUN/VPN 环境且业务需要 WebRTC 候选时使用）。 |
 | 内核版本 | 跟随默认版本，或固定某个已安装版本；固定版本缺失时启动会报错，不会悄悄换内核。 |
 | 扩展 | 从扩展库勾选。启动时扩展复制到 Profile 内的 `ProxyBridgeExtensions/`，随 Profile 一起同步，Docker worker 同样可用。 |

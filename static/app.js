@@ -4110,7 +4110,7 @@ function renderBrowserConfigFingerprint(mode, instance) {
   const textFields = keep ? "" : `${browserConfigField("平台版本", `<input name="platform_version" value="${value("platform_version")}" placeholder="留空使用内核默认值，例如 10.0.0">`)}${browserConfigField("品牌版本", `<input name="brand_version" value="${value("brand_version")}" placeholder="留空跟随内核版本">`)}${browserConfigField("窗口尺寸", `<input name="window_size" value="${value("window_size")}" placeholder="留空自动，例如 1920x1080">`)}`;
   const disabled = new Set(mode === "create" ? (macLocalBrowser() ? browserConfig.MACOS_DETECTION_FRIENDLY_DISABLED : []) : (fp.disable_spoofing || []));
   const presetHint = macLocalBrowser()
-    ? "实测 macOS 上 Canvas/字体伪装会被 Pixelscan 判定为 masking，148+ 的 GPU 伪装（Apple M2/M4）也易与真实 Mac 屏幕及核心数矛盾；关闭这三项后与同型号 Mac 高度自洽，音频、ClientRects 等仍按种子区分。"
+    ? "实测 macOS 上除 Canvas/字体 masking 与 GPU 伪造冲突外，Audio 伪装会产生非整数采样率（44099.996 Hz），ClientRects 会注入约 0.0009px 固定亚像素偏移；默认关闭全部 5 项以追求零篡改痕迹，多号防关联可按需重新开启 Audio 或 ClientRects。"
     : "Canvas 噪声与字体伪装容易被检测站识别；关闭后同一台电脑上各环境的 Canvas 与字体相同，其他特征仍按种子区分。";
   const spoofing = keep
     ? browserConfigField("关闭伪装项", `<select name="spoofing_preset">${selectOptionsMarkup(browserConfig.SPOOFING_PRESET_OPTIONS, "", { keep: true })}</select>`, presetHint)
@@ -4132,7 +4132,7 @@ function renderBrowserConfigLocale(mode, instance) {
     ? `<div class="core-upload-platform">当前生效：${escapeHtml(instance.runtime_locale.timezone || "")}（${escapeHtml(browserConfig.localeSourceLabel(instance.runtime_locale.timezone_source))}） · ${escapeHtml(instance.runtime_locale.language || "")}（${escapeHtml(browserConfig.localeSourceLabel(instance.runtime_locale.language_source))}）</div>`
     : "";
   const custom = keep ? "" : `${browserConfigField("自定义时区", `<input name="timezone" value="${escapeHtml(fp.timezone || "")}" placeholder="IANA 名称，例如 America/New_York">`)}${browserConfigField("自定义语言", `<input name="language" value="${escapeHtml(fp.language || "")}" placeholder="例如 en-US">`)}${browserConfigField("Accept-Language", `<input name="accept_language" value="${escapeHtml(fp.accept_language || "")}" placeholder="留空按语言生成，例如 en-US,en;q=0.9">`)}`;
-  return `<section data-config-panel="locale" hidden>${runtime}${browserConfigField("时区来源", `<select name="timezone_mode">${selectOptionsMarkup(modes, current("timezone_mode", "exit_ip"), { keep })}</select>`, "按出口 IP：启动前经该节点代理查询出口所在时区，失败时回退到节点地区。")}${browserConfigField("语言来源", `<select name="language_mode">${selectOptionsMarkup(languageModes, current("language_mode", defaultLanguageMode), { keep })}</select>`, languageHint)}${custom}${browserConfigField("地理位置权限", `<select name="geolocation">${selectOptionsMarkup(browserConfig.GEOLOCATION_OPTIONS, current("geolocation", "block"), { keep })}</select>`, "系统定位基于 Wi-Fi 等信号，不经过代理；建议禁止，避免暴露真实位置。")}${browserConfigField("WebRTC 策略", `<select name="webrtc_policy">${selectOptionsMarkup(browserConfig.WEBRTC_POLICY_OPTIONS, current("webrtc_policy", "disable_non_proxied_udp"), { keep })}</select>`, "推荐保持「禁止非代理 UDP」防止真实 IP 泄漏；仅在全局 TUN/VPN 环境且业务需要 WebRTC 候选时再放宽。")}</section>`;
+  return `<section data-config-panel="locale" hidden>${runtime}${browserConfigField("时区来源", `<select name="timezone_mode">${selectOptionsMarkup(modes, current("timezone_mode", "exit_ip"), { keep })}</select>`, "按出口 IP：启动前经该节点代理查询出口所在时区，失败时回退到节点地区。")}${browserConfigField("语言来源", `<select name="language_mode">${selectOptionsMarkup(languageModes, current("language_mode", defaultLanguageMode), { keep })}</select>`, languageHint)}${custom}${browserConfigField("地理位置权限", `<select name="geolocation">${selectOptionsMarkup(browserConfig.GEOLOCATION_OPTIONS, current("geolocation", "ask"), { keep })}</select>`, "推荐「询问」：网站看到正常的 prompt 权限，只要不点击允许就不会暴露真实位置；「全局禁止」会让所有网站直接读到 denied（Pixelscan 会提示定位被拦截）。")}${browserConfigField("WebRTC 策略", `<select name="webrtc_policy">${selectOptionsMarkup(browserConfig.WEBRTC_POLICY_OPTIONS, current("webrtc_policy", "disable_non_proxied_udp"), { keep })}</select>`, "推荐保持「禁止非代理 UDP」防止真实 IP 泄漏；仅在全局 TUN/VPN 环境且业务需要 WebRTC 候选时再放宽。")}</section>`;
 }
 
 function renderBrowserExtensionList(selectedIds) {
@@ -4231,6 +4231,7 @@ function refreshBrowserConfigWarnings() {
       brand: values.brand,
       brand_version: values.brand_version,
       language_mode: values.language_mode,
+      geolocation: values.geolocation,
       webrtc_policy: values.webrtc_policy,
       disable_spoofing: values.disable_spoofing || [],
     },
@@ -5388,13 +5389,15 @@ async function handleAction(event) {
       if (cores && macLocalBrowser() && hostCores !== "0" && cores.value === "0") {
         cores.value = hostCores;
       }
+      const geolocation = form.querySelector('[name="geolocation"]');
+      if (geolocation) geolocation.value = "ask";
       const webrtcPolicy = form.querySelector('[name="webrtc_policy"]');
       if (webrtcPolicy) webrtcPolicy.value = "disable_non_proxied_udp";
       refreshBrowserConfigWarnings();
       showToast(
         macLocalBrowser()
-          ? "已关闭字体、Canvas 与 GPU 伪装，语言改为跟随系统并匹配本机核心数；保存后重启浏览器生效"
-          : "已关闭 Canvas 与字体伪装；保存后重启浏览器生效",
+          ? "已关闭字体、Audio、Canvas、ClientRects 与 GPU 伪装，语言改为跟随系统、定位改为询问并匹配本机核心数；保存后重启浏览器生效"
+          : "已关闭 Canvas 与字体伪装，定位改为询问；保存后重启浏览器生效",
       );
     } else if (action === "regenerate-browser-fingerprint") {
       if (await regenerateBrowserFingerprints([button.dataset.instance])) {
