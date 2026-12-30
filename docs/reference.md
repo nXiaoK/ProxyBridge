@@ -185,6 +185,7 @@ outputs/ProxyBridgeMenuBar.app
 - 订阅刷新导致节点 ID 变化（例如机场修改了参数）时，绑定的浏览器记录与 Profile 会保留，原节点在节点列表中显示为「已从订阅移除 · 仅为浏览器记录保留」，换绑或删除最后一条记录后自动清理。手动删除订阅时默认同样保留，只有在确认框中勾选后才会连同 Profile 永久删除。
 - macOS 上点击窗口左上角红色按钮关闭浏览器的最后一个窗口后，Chromium 默认仍驻留在 Dock；ProxyBridge 会为本机浏览器加载「ProxyBridge Window Helper」扩展，窗口全部关闭时立即通知控制台，按「停止」同样的流程结束浏览器（保留本地代理，并按设置自动上传 Profile），列表状态随之变为已停止。该扩展位于工作目录的 `browser_extensions/window_helper/`，不进入 Profile，没有内容脚本，网页无法探测；每次启动通过扩展目录内的 `config.json` 下发新的一次性令牌。只开一个窗口中的部分标签或关闭多窗口中的一个不会触发。设置环境变量 `PROXY_BRIDGE_BROWSER_STOP_ON_LAST_WINDOW=0` 可关闭此行为；控制台只监听局域网地址（`--host` 为具体 IP）时也不会启用。Windows 与 Linux 上关闭最后一个窗口本身就会退出浏览器，不加载该扩展。
 - 实际指纹还会受内核版本和运行环境影响，不保证匿名性或无法被网站关联。
+- 多开窗口区分：启动浏览器时会自动以「优先标签、未填时用名称」同步浏览器外壳标识——在书签栏最左侧维护 ProxyBridge 专属环境名牌文件夹（例如 `【GoogleCloud-TW-SS-chatgpt】`，不影响用户自建书签，改名后下次启动自动更新）、同步 Profile 名称（悬停/点击右上角头像可见）并传入原生 `--window-name`（窗口菜单、Dock 右键、任务栏与 `Alt+Tab` 可见）。这些标识均位于浏览器外壳，不注入网页脚本，对指纹零影响。设置环境变量 `PROXY_BRIDGE_BROWSER_IDENTITY_BOOKMARK=0` 可关闭书签栏名牌。
 - 默认使用 `--webrtc-ip-handling-policy=disable_non_proxied_udp` 阻止非代理 UDP 候选，可在浏览器配置的「时区与语言」中按需调整 WebRTC 策略。
 
 ### 指纹内核版本
@@ -279,6 +280,7 @@ Proxy Bridge console: http://127.0.0.1:8787/#token=...
 | `PROXY_BRIDGE_BUNDLED_DIR` | 离线包目录，内含 `sing-box/`、`xray/`、`fingerprint-chromium/` 子目录及官方安装包；未设置时查找程序资源目录下的 `bundled/`（macOS App 为 `Contents/Resources/bridge/bundled`）以及 Windows 可执行文件旁的 `bundled\`。对应组件未安装时首次启动自动从这里安装 |
 | `PROXY_BRIDGE_BROWSER_STOP_ON_LAST_WINDOW` | 仅 macOS：默认开启，关闭浏览器最后一个窗口后自动停止该浏览器；设为 `0` / `false` / `off` 时保持 Chromium 的 Dock 驻留行为 |
 | `PROXY_BRIDGE_BROWSER_GOOGLE_SEARCH_EXTENSION` | 默认开启（`1`），加载内置 Google 搜索扩展以在 Ungoogled Chromium 中提供 Google 地址栏搜索；设为 `0` / `false` / `no` / `off` 时不加载（若同时关闭窗口助手且未勾选自定义扩展，启动命令行将完全不含 `--load-extension`） |
+| `PROXY_BRIDGE_BROWSER_IDENTITY_BOOKMARK` | 默认开启（`1`），启动浏览器时在书签栏最左侧写入 ProxyBridge 专属环境名牌文件夹以区分多开窗口；设为 `0` / `false` / `no` / `off` 时关闭（仍保留原生窗口名 `--window-name` 与 Profile 名称，不会删除用户自建书签） |
 | `PROXY_BRIDGE_PAYLOAD_DISABLED` | 设为 `1` 时忽略软件更新安装的后端载荷，使用 App / exe 内置后端；其他更新相关变量见[软件更新](#软件更新) |
 
 说明：

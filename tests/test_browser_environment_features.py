@@ -311,6 +311,45 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         self.assertFalse(any(arg.startswith("--load-extension=") for arg in cmd_relaxed))
         self.assertIn("--webrtc-ip-handling-policy=default_public_interface_only", cmd_public)
 
+    def test_launch_writes_browser_ui_identity_badge_profile_name_and_window_name(self) -> None:
+        self.install_stub_kernel()
+        state = app.empty_state()
+        state["nodes"] = [{"id": "node-tw", "name": "TW", "region": "台湾", "protocol": "vless"}]
+        record = app.create_browser_instance_record(state, "node-tw", {"name": "浏览器 1", "label": "台湾-ChatGPT"})
+        state["browser_instances"] = [record]
+        app.save_state(state)
+
+        command = self.launch(record["id"], lambda _port: {"ip": "1.1.1.1", "region_code": "TW", "timezone": "Asia/Taipei"})
+        self.assertIn("--window-name=台湾-ChatGPT", command)
+
+        profile = Path(record["profile_path"])
+        prefs = json.loads((profile / "Default" / "Preferences").read_text(encoding="utf-8"))
+        self.assertEqual(prefs["profile"]["name"], "台湾-ChatGPT")
+        self.assertFalse(prefs["profile"]["using_default_name"])
+        self.assertTrue(prefs["bookmark_bar"]["show_on_all_tabs"])
+
+        local_state = json.loads((profile / "Local State").read_text(encoding="utf-8"))
+        self.assertEqual(local_state["profile"]["info_cache"]["Default"]["name"], "台湾-ChatGPT")
+
+        bookmarks = json.loads((profile / "Default" / "Bookmarks").read_text(encoding="utf-8"))
+        children = bookmarks["roots"]["bookmark_bar"]["children"]
+        self.assertEqual(children[0]["name"], "【台湾-ChatGPT】")
+        self.assertEqual(children[0]["guid"], app.browser_fingerprint.BROWSER_IDENTITY_BOOKMARK_GUID)
+
+        # 关闭书签栏名牌环境变量后，空名牌自动移除，且窗口名与 Profile 名保留。
+        with app.PROCESS_LOCK:
+            app.BROWSER_PROCESS_TABLE.pop(record["id"], None)
+            app.BROWSER_TABLE.clear()
+        saved = app.load_state()
+        saved["browser_instances"][0]["status"] = "stopped"
+        saved["browser_instances"][0]["label"] = ""
+        app.save_state(saved)
+        with mock.patch.dict(os.environ, {"PROXY_BRIDGE_BROWSER_IDENTITY_BOOKMARK": "0"}):
+            command2 = self.launch(record["id"], lambda _port: {"ip": "1.1.1.1", "region_code": "TW", "timezone": "Asia/Taipei"})
+        self.assertIn("--window-name=浏览器 1", command2)
+        bookmarks_after = json.loads((profile / "Default" / "Bookmarks").read_text(encoding="utf-8"))
+        self.assertEqual(bookmarks_after["roots"]["bookmark_bar"]["children"], [])
+
     def test_exit_lookup_failure_falls_back_to_region_and_cdp_flag_is_added(self) -> None:
         self.install_stub_kernel()
         state = app.empty_state()
@@ -829,6 +868,7 @@ class BrokerFingerprintPayloadTests(unittest.TestCase):
                 language="",
                 accept_language="",
                 window_size="1600x900",
+                window_name="台湾-ChatGPT",
                 extension_ids=["abcdef0123456789"],
                 start_urls=["https://www.browserscan.net/?a=1"],
             )
@@ -839,6 +879,7 @@ class BrokerFingerprintPayloadTests(unittest.TestCase):
         self.assertIn("--fingerprint-hardware-concurrency=14", switches)
         self.assertIn("--disable-spoofing=audio,gpu", switches)
         self.assertIn("--window-size=1600,900", switches)
+        self.assertIn("--window-name=台湾-ChatGPT", switches)
         self.assertIn("--load-extension=/config/browser-profile/ProxyBridgeExtensions/abcdef0123456789", switches)
         self.assertFalse(any(arg.startswith(("--lang=", "--accept-lang=")) for arg in switches))
         self.assertEqual(values["webrtc_policy"], "default_public_interface_only")
@@ -850,6 +891,7 @@ class BrokerFingerprintPayloadTests(unittest.TestCase):
             {"disable_spoofing": ["webgl"]},
             {"webrtc_policy": "allow_all"},
             {"window_size": "1x1"},
+            {"window_name": "bad name with spaces"},
             {"extension_ids": ["../../etc"]},
             {"start_urls": ["https://a.test/ --remote-debugging-port=9222"]},
             {"start_urls": ["file:///etc/passwd"]},

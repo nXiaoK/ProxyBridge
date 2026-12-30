@@ -518,6 +518,8 @@ WORKER_HARDWARE_CONCURRENCY = frozenset({0, 2, 4, 6, 8, 10, 11, 12, 14, 16, 18, 
 WORKER_WEBRTC_POLICIES = frozenset({"disable_non_proxied_udp", "default_public_interface_only", "default"})
 WORKER_VERSION_PATTERN = re.compile(r"\d{1,4}(?:\.\d{1,6}){0,3}")
 WORKER_WINDOW_SIZE_PATTERN = re.compile(r"(\d{3,4})x(\d{3,4})")
+# Docker worker 窗口名白名单：不含空白与 shell 特殊字符，安全拼接至 CHROME_CLI。
+WORKER_WINDOW_NAME_PATTERN = re.compile(r"[A-Za-z0-9._\u4e00-\u9fff-]{1,60}")
 WORKER_EXTENSION_ID_PATTERN = re.compile(r"[a-f0-9]{16}")
 WORKER_START_URL_PATTERN = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]{1,2040}")
 WORKER_PROFILE_MOUNT = "/config/browser-profile"
@@ -557,6 +559,10 @@ def _validate_worker_fingerprint(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         raise BrokerError("远程浏览器窗口尺寸参数无效")
     values["window_size"] = window_size
+    window_name = str(payload.get("window_name") or "").strip()
+    if window_name and WORKER_WINDOW_NAME_PATTERN.fullmatch(window_name) is None:
+        raise BrokerError("远程浏览器窗口名称参数无效")
+    values["window_name"] = window_name
     raw_extensions = payload.get("extension_ids") or []
     if (
         not isinstance(raw_extensions, list)
@@ -599,6 +605,8 @@ def _worker_fingerprint_switches(values: dict[str, Any]) -> list[str]:
     if values.get("window_size"):
         width, height = values["window_size"].split("x", 1)
         switches.append(f"--window-size={width},{height}")
+    if values.get("window_name"):
+        switches.append(f"--window-name={values['window_name']}")
     if values.get("extension_ids"):
         # 扩展由主服务复制到 Profile 内 ProxyBridgeExtensions/<ID>/，随 Profile 挂载进 worker。
         switches.append(

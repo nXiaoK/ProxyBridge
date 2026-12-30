@@ -224,6 +224,59 @@ class LaunchSwitchTests(unittest.TestCase):
         bf.apply_geolocation_preference(prefs, "ask")
         self.assertEqual(prefs["profile"]["default_content_setting_values"], {"notifications": 2})
 
+    def test_browser_identity_display_name_prefs_and_bookmark_badge(self) -> None:
+        self.assertEqual(bf.browser_display_name({"label": "  TW-ChatGPT \n", "name": "浏览器 1"}), "TW-ChatGPT")
+        self.assertEqual(bf.browser_display_name({"label": "", "name": "浏览器 2"}), "浏览器 2")
+        self.assertEqual(bf.browser_display_name({}), "浏览器")
+        self.assertEqual(bf.bookmark_identity_label("TW-ChatGPT"), "【TW-ChatGPT】")
+        self.assertEqual(bf.bookmark_identity_label("【已有括号】"), "【已有括号】")
+
+        # 首次写入会默认开启书签栏，但用户手动隐藏（False）后不再覆盖。
+        prefs: dict[str, object] = {}
+        bf.apply_profile_identity_preferences(prefs, "TW-ChatGPT", show_bookmark_bar=True)
+        self.assertEqual(prefs["profile"]["name"], "TW-ChatGPT")
+        self.assertFalse(prefs["profile"]["using_default_name"])
+        self.assertTrue(prefs["bookmark_bar"]["show_on_all_tabs"])
+
+        prefs["bookmark_bar"]["show_on_all_tabs"] = False
+        bf.apply_profile_identity_preferences(prefs, "改名后", show_bookmark_bar=True)
+        self.assertEqual(prefs["profile"]["name"], "改名后")
+        self.assertFalse(prefs["bookmark_bar"]["show_on_all_tabs"])
+
+        local_state: dict[str, object] = {}
+        bf.apply_local_state_profile_name(local_state, "改名后")
+        self.assertEqual(local_state["profile"]["info_cache"]["Default"]["name"], "改名后")
+        self.assertFalse(local_state["profile"]["info_cache"]["Default"]["is_using_default_name"])
+
+        # 书签栏名牌：新建 -> 无变化不写 -> 保留用户书签并支持改名 -> 关闭时仅移除空名牌。
+        created, changed = bf.apply_identity_bookmark(None, "TW-ChatGPT", enabled=True, now_us=100)
+        self.assertTrue(changed)
+        self.assertNotIn("checksum", created)
+        bar_children = created["roots"]["bookmark_bar"]["children"]
+        self.assertEqual(len(bar_children), 1)
+        self.assertEqual(bar_children[0]["name"], "【TW-ChatGPT】")
+        self.assertEqual(bar_children[0]["guid"], bf.BROWSER_IDENTITY_BOOKMARK_GUID)
+
+        same, changed_again = bf.apply_identity_bookmark(created, "TW-ChatGPT", enabled=True, now_us=200)
+        self.assertFalse(changed_again)
+        self.assertEqual(same["roots"]["bookmark_bar"]["children"][0]["name"], "【TW-ChatGPT】")
+
+        # 用户自行添加一个书签并放到首位后，改名会把名牌重新置顶且完整保留用户书签。
+        with_user = json.loads(json.dumps(created))
+        with_user["checksum"] = "stale-md5"
+        with_user["roots"]["bookmark_bar"]["children"].insert(
+            0, {"id": "10", "name": "我的收藏", "type": "url", "url": "https://example.com/"}
+        )
+        renamed, renamed_changed = bf.apply_identity_bookmark(with_user, "JP-工作", enabled=True, now_us=300)
+        self.assertTrue(renamed_changed)
+        self.assertNotIn("checksum", renamed)
+        names = [item["name"] for item in renamed["roots"]["bookmark_bar"]["children"]]
+        self.assertEqual(names, ["【JP-工作】", "我的收藏"])
+
+        removed, removed_changed = bf.apply_identity_bookmark(renamed, "JP-工作", enabled=False, now_us=400)
+        self.assertTrue(removed_changed)
+        self.assertEqual([item["name"] for item in removed["roots"]["bookmark_bar"]["children"]], ["我的收藏"])
+
     def test_version_extraction_from_package_names(self) -> None:
         self.assertEqual(bf.fingerprint_version_from_name("ungoogled-chromium_150.0.7871.186-1_linux.tar.xz"), "150.0.7871.186")
         self.assertEqual(bf.fingerprint_version_from_name("v148.0.7778.215"), "148.0.7778.215")

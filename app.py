@@ -1504,6 +1504,81 @@ def apply_browser_profile_preferences(profile_path: Path, config: dict[str, Any]
         _write_profile_preferences(prefs_path, prefs)
 
 
+def browser_identity_bookmark_enabled() -> bool:
+    """是否在浏览器书签栏最左侧自动写入「环境名牌」文件夹以区分多开窗口。
+
+    环境变量 PROXY_BRIDGE_BROWSER_IDENTITY_BOOKMARK 设为 0 / false / no / off 时关闭；
+    关闭后仍会写入原生窗口名（--window-name）与 Profile 名称，且不会删除用户自建书签。
+    """
+    value = str(os.environ.get("PROXY_BRIDGE_BROWSER_IDENTITY_BOOKMARK", "1")).strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _read_profile_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_profile_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.replace(path)
+
+
+def apply_browser_profile_identity(profile_path: Path, display_name: str) -> None:
+    """将浏览器配置名称同步到 Chromium 外壳 UI（书签栏名牌、Profile 名称与 Local State 缓存）。
+
+    只修改浏览器外壳状态文件，不向网页注入脚本或改动网页 DOM，对浏览器指纹零影响。
+    """
+    show_bookmark = browser_identity_bookmark_enabled()
+
+    # 1. Default/Preferences：更新 Profile 显示名称；书签栏名牌开启且用户未手动隐藏时默认展开书签栏。
+    prefs_path, prefs = _read_profile_preferences(profile_path)
+    before_prefs = json.dumps(prefs, sort_keys=True, ensure_ascii=False)
+    browser_fingerprint.apply_profile_identity_preferences(
+        prefs,
+        display_name,
+        show_bookmark_bar=show_bookmark,
+    )
+    if json.dumps(prefs, sort_keys=True, ensure_ascii=False) != before_prefs:
+        _write_profile_preferences(prefs_path, prefs)
+
+    # 2. Local State：同步 Profile 缓存名，使右上角头像悬停与菜单显示配置名称。
+    local_state_path = profile_path / "Local State"
+    local_state = _read_profile_json(local_state_path)
+    before_local_state = json.dumps(local_state, sort_keys=True, ensure_ascii=False)
+    browser_fingerprint.apply_local_state_profile_name(local_state, display_name)
+    if json.dumps(local_state, sort_keys=True, ensure_ascii=False) != before_local_state:
+        _write_profile_json(local_state_path, local_state)
+
+    # 3. Default/Bookmarks：在书签栏最左侧无损维护 ProxyBridge 专属环境名牌文件夹。
+    bookmarks_path = profile_path / "Default" / "Bookmarks"
+    existing_bookmarks = _read_profile_json(bookmarks_path) if bookmarks_path.exists() else None
+    updated_bookmarks, bookmarks_changed = browser_fingerprint.apply_identity_bookmark(
+        existing_bookmarks,
+        display_name,
+        enabled=show_bookmark,
+    )
+    if bookmarks_changed:
+        _write_profile_json(bookmarks_path, updated_bookmarks)
+        # 移除旧备份避免 Chromium 误用过期校验和回滚刚更新的名牌。
+        (profile_path / "Default" / "Bookmarks.bak").unlink(missing_ok=True)
+
+
+def _worker_safe_window_name(display_name: str) -> str:
+    """将展示名称规整为适合 Docker worker CHROME_CLI 空白拆分的无空格窗口名。"""
+    collapsed = re.sub(r"\s+", "-", str(display_name or "").strip())
+    cleaned = re.sub(r"[^A-Za-z0-9._\u4e00-\u9fff-]", "", collapsed).strip("-.")
+    return cleaned[:60]
+
+
 def browser_google_search_extension_enabled() -> bool:
     """是否加载内置 Google 默认搜索扩展（Ungoogled Chromium 默认不含 Google 搜索引擎）。
 
@@ -9118,8 +9193,10 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
         config = browser_fingerprint.normalize_fingerprint_config(
             instance_snapshot.get("fingerprint"), browser_fingerprint.legacy_fingerprint_config()
         )
+        display_name = browser_fingerprint.browser_display_name(instance_snapshot)
         configure_browser_profile_defaults(chromium_profile)
         apply_browser_profile_preferences(chromium_profile, config)
+        apply_browser_profile_identity(chromium_profile, display_name)
         kernel_version = str(instance_snapshot.get("kernel_version") or "")
         fingerprint_rel = remote_browser_fingerprint_relative(kernel_version)
         kernel_id = kernel_version or _default_fingerprint_kernel_id(list_fingerprint_kernels())
@@ -9177,6 +9254,7 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
                 "disable_spoofing": config["disable_spoofing"],
                 "webrtc_policy": config["webrtc_policy"],
                 "window_size": config["window_size"],
+                "window_name": _worker_safe_window_name(display_name),
                 "extension_ids": extension_ids,
                 "start_urls": start_urls,
             }
@@ -9436,8 +9514,10 @@ def _run_browser_launch(
     config = browser_fingerprint.normalize_fingerprint_config(
         instance.get("fingerprint"), browser_fingerprint.legacy_fingerprint_config()
     )
+    display_name = browser_fingerprint.browser_display_name(instance)
     configure_browser_profile_defaults(profile_path)
     apply_browser_profile_preferences(profile_path, config)
+    apply_browser_profile_identity(profile_path, display_name)
     extension_paths: list[str] = []
     if browser_google_search_extension_enabled():
         extension_paths.append(str(ensure_google_search_extension()))
@@ -9480,6 +9560,9 @@ def _run_browser_launch(
         # WebRTC IP 策略（默认 disable_non_proxied_udp）：经内核二进制验证存在 --webrtc-ip-handling-policy，
         # 非代理 UDP 被禁用以防 STUN 泄漏真实 IP；用户在配置中选择 default 时省略该开关。
         *([webrtc_switch] if webrtc_switch else []),
+        # 原生窗口名称（Chromium --window-name）：在系统窗口菜单、Dock、任务栏与 Alt+Tab 中
+        # 展示浏览器配置名称，不影响网页 document.title 或任何 JS 指纹。
+        f"--window-name={display_name}",
         "--no-first-run",
         "--no-default-browser-check",
         *([f"--load-extension={','.join(extension_paths)}"] if extension_paths else []),

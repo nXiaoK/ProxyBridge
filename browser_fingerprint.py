@@ -542,6 +542,239 @@ def apply_geolocation_preference(prefs: dict[str, Any], mode: str) -> None:
         defaults.pop("geolocation", None)
 
 
+# ---------------------------------------------------------------------------
+# 浏览器窗口与 Profile 界面标识（纯浏览器外壳，零网页 DOM/指纹影响）
+# ---------------------------------------------------------------------------
+
+# 浏览器窗口名与书签栏名牌最大长度，避免过长在标题栏或书签栏被大幅截断。
+BROWSER_DISPLAY_NAME_MAX = 60
+# ProxyBridge 写入书签栏最左侧「环境名牌」文件夹的固定 GUID；每次启动只更新该条目，不影响用户自建书签。
+BROWSER_IDENTITY_BOOKMARK_GUID = "7b8f2c4a-9e1d-4c6b-8a3f-5d2e1b9c4a70"
+BROWSER_IDENTITY_META_KEY = "proxybridge_identity"
+# Chromium Bookmarks 使用 1601-01-01 起算的微秒时间戳（与 Unix 纪元相差 11644473600 秒）。
+_CHROME_EPOCH_OFFSET_US = 11_644_473_600_000_000
+_BOOKMARK_ROOT_GUIDS = {
+    "bookmark_bar": ("1", "0bc5d13f-2cba-5d74-951f-3f233fe6c908", "Bookmarks bar"),
+    "other": ("2", "82b081ec-3dd3-529c-8475-ab6c344590dd", "Other bookmarks"),
+    "synced": ("3", "4cf2e351-0e85-532b-bb37-df045d8f8d0f", "Mobile bookmarks"),
+}
+
+
+def browser_display_name(instance: dict[str, Any]) -> str:
+    """生成浏览器界面展示名称：优先使用配置里的「标签」，未填时回退「名称」。"""
+    raw = str(instance.get("label") or "").strip() or str(instance.get("name") or "").strip() or "浏览器"
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in raw)
+    collapsed = re.sub(r"\s+", " ", cleaned).strip()
+    return (collapsed[:BROWSER_DISPLAY_NAME_MAX].rstrip()) or "浏览器"
+
+
+def bookmark_identity_label(display_name: str) -> str:
+    """格式化书签栏名牌文字：用中文方括号包裹，一眼区分于普通书签文件夹。"""
+    text = str(display_name or "").strip() or "浏览器"
+    if text.startswith(("【", "[")):
+        return text
+    return f"【{text}】"
+
+
+def apply_profile_identity_preferences(
+    prefs: dict[str, Any],
+    display_name: str,
+    *,
+    show_bookmark_bar: bool = True,
+) -> None:
+    """写入 Chromium Profile 显示名称与书签栏默认可见性（尊重用户手动隐藏书签栏的选择）。"""
+    name = str(display_name or "").strip()
+    if name:
+        profile = prefs.get("profile")
+        if not isinstance(profile, dict):
+            profile = {}
+            prefs["profile"] = profile
+        profile["name"] = name
+        profile["using_default_name"] = False
+    if show_bookmark_bar:
+        bookmark_bar = prefs.get("bookmark_bar")
+        if not isinstance(bookmark_bar, dict):
+            bookmark_bar = {}
+            prefs["bookmark_bar"] = bookmark_bar
+        # 仅在用户尚未显式设置过书签栏显隐时默认展开；若用户手动隐藏（False），保持用户选择。
+        if "show_on_all_tabs" not in bookmark_bar:
+            bookmark_bar["show_on_all_tabs"] = True
+
+
+def apply_local_state_profile_name(
+    local_state: dict[str, Any],
+    display_name: str,
+    *,
+    profile_dir: str = "Default",
+) -> None:
+    """同步更新 Chromium Local State 中的 Profile 缓存名称，让右上角头像菜单显示配置名。"""
+    name = str(display_name or "").strip()
+    if not name:
+        return
+    profile = local_state.get("profile")
+    if not isinstance(profile, dict):
+        profile = {}
+        local_state["profile"] = profile
+    info_cache = profile.get("info_cache")
+    if not isinstance(info_cache, dict):
+        info_cache = {}
+        profile["info_cache"] = info_cache
+    entry = info_cache.get(profile_dir)
+    if not isinstance(entry, dict):
+        entry = {}
+        info_cache[profile_dir] = entry
+    entry["name"] = name
+    entry["is_using_default_name"] = False
+
+
+def _chrome_timestamp_us(now_us: int | None = None) -> str:
+    if now_us is not None:
+        return str(int(now_us))
+    return str(int(time.time() * 1_000_000) + _CHROME_EPOCH_OFFSET_US)
+
+
+def _is_identity_bookmark_node(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("guid") == BROWSER_IDENTITY_BOOKMARK_GUID:
+        return True
+    meta = node.get("meta_info")
+    return isinstance(meta, dict) and str(meta.get(BROWSER_IDENTITY_META_KEY) or "") == "1"
+
+
+def _max_bookmark_id(node: Any) -> int:
+    highest = 0
+    if isinstance(node, dict):
+        try:
+            highest = max(highest, int(str(node.get("id") or "0")))
+        except ValueError:
+            pass
+        children = node.get("children")
+        if isinstance(children, list):
+            for child in children:
+                highest = max(highest, _max_bookmark_id(child))
+    return highest
+
+
+def apply_identity_bookmark(
+    bookmarks: Any,
+    display_name: str,
+    *,
+    enabled: bool = True,
+    now_us: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """在 Chromium Default/Bookmarks 书签栏首位无损维护 ProxyBridge 环境名牌文件夹。
+
+    返回 (更新后的 Bookmarks 字典, 是否发生变更)。修改时会移除顶层 checksum，
+    由 Chromium 启动时自动校验并重新生成，避免破坏用户既有书签。
+    """
+    stamp = _chrome_timestamp_us(now_us)
+    has_valid_root = (
+        isinstance(bookmarks, dict)
+        and isinstance(bookmarks.get("roots"), dict)
+        and isinstance(bookmarks["roots"].get("bookmark_bar"), dict)
+    )
+    if not has_valid_root:
+        if not enabled:
+            return (bookmarks if isinstance(bookmarks, dict) else {}), False
+        data: dict[str, Any] = {
+            "roots": {
+                key: {
+                    "children": [],
+                    "date_added": stamp,
+                    "date_last_used": "0",
+                    "date_modified": stamp,
+                    "guid": guid,
+                    "id": root_id,
+                    "name": root_name,
+                    "type": "folder",
+                }
+                for key, (root_id, guid, root_name) in _BOOKMARK_ROOT_GUIDS.items()
+            },
+            "version": 1,
+        }
+    else:
+        data = json.loads(json.dumps(bookmarks))
+        data.setdefault("version", 1)
+
+    roots = data["roots"]
+    for key, (root_id, guid, root_name) in _BOOKMARK_ROOT_GUIDS.items():
+        if not isinstance(roots.get(key), dict):
+            roots[key] = {
+                "children": [],
+                "date_added": stamp,
+                "date_last_used": "0",
+                "date_modified": stamp,
+                "guid": guid,
+                "id": root_id,
+                "name": root_name,
+                "type": "folder",
+            }
+    bar = roots["bookmark_bar"]
+    children = bar.get("children")
+    if not isinstance(children, list):
+        children = []
+        bar["children"] = children
+
+    existing_index = next((idx for idx, item in enumerate(children) if _is_identity_bookmark_node(item)), None)
+
+    if not enabled:
+        if existing_index is None:
+            return data, False
+        existing = children[existing_index]
+        # 仅在文件夹为空时自动移除，避免误删用户手动放进该文件夹的书签。
+        if existing.get("children"):
+            return data, False
+        children.pop(existing_index)
+        bar["date_modified"] = stamp
+        data.pop("checksum", None)
+        return data, True
+
+    target_name = bookmark_identity_label(display_name)
+    if existing_index is not None:
+        node = children[existing_index]
+        meta = node.get("meta_info") if isinstance(node.get("meta_info"), dict) else {}
+        unchanged = (
+            existing_index == 0
+            and node.get("type") == "folder"
+            and node.get("name") == target_name
+            and node.get("guid") == BROWSER_IDENTITY_BOOKMARK_GUID
+            and str(meta.get(BROWSER_IDENTITY_META_KEY) or "") == "1"
+        )
+        if unchanged:
+            return data, False
+        node["name"] = target_name
+        node["type"] = "folder"
+        node["guid"] = BROWSER_IDENTITY_BOOKMARK_GUID
+        node["date_modified"] = stamp
+        if not isinstance(node.get("children"), list):
+            node["children"] = []
+        meta[BROWSER_IDENTITY_META_KEY] = "1"
+        node["meta_info"] = meta
+        if existing_index != 0:
+            children.pop(existing_index)
+            children.insert(0, node)
+    else:
+        next_id = max(3, max((_max_bookmark_id(root) for root in roots.values()), default=3)) + 1
+        children.insert(
+            0,
+            {
+                "children": [],
+                "date_added": stamp,
+                "date_last_used": "0",
+                "date_modified": stamp,
+                "guid": BROWSER_IDENTITY_BOOKMARK_GUID,
+                "id": str(next_id),
+                "meta_info": {BROWSER_IDENTITY_META_KEY: "1"},
+                "name": target_name,
+                "type": "folder",
+            },
+        )
+    bar["date_modified"] = stamp
+    data.pop("checksum", None)
+    return data, True
+
+
 def fingerprint_version_from_name(name: str) -> str:
     """从内核安装包文件名或 Release tag 中提取 Chromium 版本号。"""
     match = re.search(r"(?<![\d.])(\d{2,4}\.\d+\.\d+\.\d+)(?![\d.])", str(name or ""))
