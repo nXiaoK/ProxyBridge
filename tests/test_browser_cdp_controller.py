@@ -276,10 +276,18 @@ class CdpClientControllerTests(unittest.TestCase):
         self.assertEqual(shot["dpr"], 2.0)
         shot_calls = [c for c in server.calls if c["method"] == "Page.captureScreenshot"]
         self.assertEqual(shot_calls[-1]["params"]["clip"]["scale"], 0.5)
+        # 默认不调用 Runtime.enable，避免触发 CDP Runtime 检测；且 DPR 读取必须在隔离上下文内完成。
+        self.assertFalse(any(c["method"] == "Runtime.enable" for c in server.calls))
+        dpr_evals = [
+            c for c in server.calls
+            if c["method"] == "Runtime.evaluate" and "devicePixelRatio" in str((c.get("params") or {}).get("expression") or "")
+        ]
+        self.assertTrue(dpr_evals)
+        self.assertTrue(all(int((c.get("params") or {}).get("contextId") or 0) > 0 for c in dpr_evals))
 
         # ref 点击、滚轮、输入、快捷键与弹窗防死锁
         server.trigger_dialog_on_click = True
-        clicked = client.click(ref="e1")
+        clicked = client.click(ref="e1", hold_ms=0)
         self.assertEqual(clicked["resolved_by"], "ref")
         self.assertEqual((clicked["x"], clicked["y"]), (140.0, 216.0))
 
@@ -300,6 +308,9 @@ class CdpClientControllerTests(unittest.TestCase):
         self.assertEqual(typed["typed_chars"], len("你好 ProxyBridge"))
         eval_res = client.evaluate("1 + 41")
         self.assertEqual(eval_res["value"], 42)
+        # 显式请求 enable_runtime=True 时才开启 Runtime.enable。
+        client.ensure_page_session("T1", enable_runtime=True)
+        self.assertTrue(any(c["method"] == "Runtime.enable" for c in server.calls))
 
 
 if __name__ == "__main__":

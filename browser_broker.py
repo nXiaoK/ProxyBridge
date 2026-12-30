@@ -512,7 +512,10 @@ def _fingerprint_relative_path(value: Any) -> str:
 WORKER_PLATFORMS = frozenset({"auto", "windows", "macos", "linux"})
 WORKER_BRANDS = frozenset({"", "Chrome", "Edge", "Opera", "Vivaldi"})
 WORKER_SPOOFING_SWITCHES = ("font", "audio", "canvas", "clientrects", "gpu")
-WORKER_HARDWARE_CONCURRENCY = frozenset({0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32})
+# CPU 核心数白名单：与 browser_fingerprint.HARDWARE_CONCURRENCY_CHOICES 同步（含 Apple Silicon 11/14/18 核）。
+WORKER_HARDWARE_CONCURRENCY = frozenset({0, 2, 4, 6, 8, 10, 11, 12, 14, 16, 18, 20, 24, 32})
+# WebRTC IP 策略白名单：默认 disable_non_proxied_udp 防止真实 IP 泄漏。
+WORKER_WEBRTC_POLICIES = frozenset({"disable_non_proxied_udp", "default_public_interface_only", "default"})
 WORKER_VERSION_PATTERN = re.compile(r"\d{1,4}(?:\.\d{1,6}){0,3}")
 WORKER_WINDOW_SIZE_PATTERN = re.compile(r"(\d{3,4})x(\d{3,4})")
 WORKER_EXTENSION_ID_PATTERN = re.compile(r"[a-f0-9]{16}")
@@ -543,6 +546,10 @@ def _validate_worker_fingerprint(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_spoofing, list) or any(item not in WORKER_SPOOFING_SWITCHES for item in raw_spoofing):
         raise BrokerError("远程浏览器关闭伪装项参数无效")
     values["disable_spoofing"] = [item for item in WORKER_SPOOFING_SWITCHES if item in raw_spoofing]
+    webrtc_policy = str(payload.get("webrtc_policy") or "disable_non_proxied_udp").strip().lower()
+    if webrtc_policy not in WORKER_WEBRTC_POLICIES:
+        raise BrokerError("远程浏览器 WebRTC 策略参数无效")
+    values["webrtc_policy"] = webrtc_policy
     window_size = str(payload.get("window_size") or "")
     match = WORKER_WINDOW_SIZE_PATTERN.fullmatch(window_size) if window_size else None
     if window_size and (
@@ -584,13 +591,11 @@ def _worker_fingerprint_switches(values: dict[str, Any]) -> list[str]:
         switches.append(f"--fingerprint-hardware-concurrency={values['hardware_concurrency']}")
     if values.get("disable_spoofing"):
         switches.append("--disable-spoofing=" + ",".join(values["disable_spoofing"]))
-    switches.extend(
-        [
-            f"--timezone={values['timezone']}",
-            f"--lang={values['language']}",
-            f"--accept-lang={values['accept_language']}",
-        ]
-    )
+    switches.append(f"--timezone={values['timezone']}")
+    if values.get("language"):
+        switches.append(f"--lang={values['language']}")
+        if values.get("accept_language"):
+            switches.append(f"--accept-lang={values['accept_language']}")
     if values.get("window_size"):
         width, height = values["window_size"].split("x", 1)
         switches.append(f"--window-size={width},{height}")
@@ -620,17 +625,25 @@ def _validate_start_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if proxy_port <= 0:
         raise BrokerError("远程浏览器代理端口无效")
     seed = _safe_positive_int(payload.get("fingerprint_seed"), 1, 1, 0x7FFFFFFF)
-    language = str(payload.get("language") or "en-US")
-    # --accept-lang 需要纯语言列表；带 ;q= 权重会让 navigator.languages 出现异常条目。
-    accept_language = ",".join(
-        dict.fromkeys(
-            part.split(";", 1)[0].strip()
-            for part in str(payload.get("accept_language") or "en-US,en").split(",")
-            if part.split(";", 1)[0].strip()
+    # 明确传入空语言（language_mode=system）时不传 --lang/--accept-lang，保持与本机一致；
+    # 未携带 language 字段的旧调用方仍回退 en-US 以保持向后兼容。
+    if "language" in payload and not str(payload.get("language") or "").strip():
+        language = ""
+        accept_language = ""
+    else:
+        language = str(payload.get("language") or "en-US")
+        # --accept-lang 需要纯语言列表；带 ;q= 权重会让 navigator.languages 出现异常条目。
+        accept_language = ",".join(
+            dict.fromkeys(
+                part.split(";", 1)[0].strip()
+                for part in str(payload.get("accept_language") or f"{language},en").split(",")
+                if part.split(";", 1)[0].strip()
+            )
         )
-    )
     timezone = str(payload.get("timezone") or "UTC")
     for label, value in (("language", language), ("accept_language", accept_language), ("timezone", timezone)):
+        if label in {"language", "accept_language"} and not value:
+            continue
         if re.fullmatch(r"[A-Za-z0-9,;=._/+:-]{1,100}", value) is None:
             raise BrokerError(f"远程浏览器 {label} 参数无效")
     return {
@@ -1223,12 +1236,18 @@ class BrowserWorkerBroker:
     def _worker_payload(self, values: dict[str, Any], port: int, secret_host_path: str) -> dict[str, Any]:
         data_volume = self._data_volume()
         init_script_host_path = self._worker_init_script_path()
+        webrtc_policy = str(values.get("webrtc_policy") or "disable_non_proxied_udp")
+        webrtc_switches = (
+            (f"--webrtc-ip-handling-policy={webrtc_policy}",)
+            if webrtc_policy != "default"
+            else ()
+        )
         cli = " ".join(
             (
                 f"--proxy-server=socks5://{self.config.proxy_host}:{values['proxy_port']}",
                 f"--user-data-dir={WORKER_PROFILE_MOUNT}",
                 *_worker_fingerprint_switches(values),
-                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                *webrtc_switches,
                 "--no-first-run",
                 "--no-default-browser-check",
                 *(values.get("start_urls") or ["https://ip.skk.moe/"]),
@@ -1239,7 +1258,8 @@ class BrowserWorkerBroker:
             "Env": [
                 "PUID=10001",
                 "PGID=10001",
-                "TZ=Etc/UTC",
+                # 容器系统时区与浏览器 --timezone 保持一致，避免系统层时间函数（libc/POSIX）与 JS 时区错位。
+                f"TZ={values['timezone']}",
                 # false 强制使用 LinuxServer 的 Xvfb/Openbox 稳定路径；true 会
                 # 启用 labwc/Wayland，部分 fingerprint-chromium 版本可触发
                 # labwc SIGABRT，最终导致 worker HTTPS 初始化超时。

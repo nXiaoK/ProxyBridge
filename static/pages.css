@@ -1474,6 +1474,27 @@ tbody tr.node-group-header td {
 }
 .browser-config-seed > span { color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: 550; }
 .browser-config-seed > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--font-size-xs); }
+.browser-config-warnings { display: flex; flex-direction: column; gap: 6px; }
+.browser-config-warnings[hidden] { display: none; }
+.browser-config-warning {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.browser-config-warning strong { color: var(--warning); font-weight: 600; white-space: nowrap; }
+.browser-config-warning.is-high { border-left-color: var(--danger); }
+.browser-config-warning.is-high strong { color: var(--danger); }
+.browser-config-warning.is-low { border-left-color: var(--text-tertiary); }
+.browser-config-warning.is-low strong { color: var(--text-secondary); }
 .browser-config-note,
 .browser-config-checks > small { color: var(--text-tertiary); font-size: var(--font-size-xs); line-height: 1.45; }
 .browser-config-checks {

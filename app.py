@@ -1457,11 +1457,12 @@ def region_locale(region: str) -> tuple[str, str, str]:
 
 
 def fingerprint_seed(node_id: str) -> int:
-    # 从节点 ID 确定性派生 32 位指纹种子:同一节点每次启动得到完全相同的指纹(可恢复环境),
-    # 不同节点得到互不相同的指纹(避免被网站关联为同一设备)。取正数并避开 0(0 在部分构建中表示关闭)。
+    # 从节点 ID 确定性派生 31 位指纹种子:同一节点每次启动得到完全相同的指纹(可恢复环境),
+    # 不同节点得到互不相同的指纹(避免被网站关联为同一设备)。同时对齐为 3 的正倍数,
+    # 保证在 fingerprint-chromium 148+ 中稳定命中符合 Chrome 规范上限的 deviceMemory=8。
     digest = hashlib.sha256(f"fp-seed::{node_id}".encode("utf-8")).digest()
     seed = int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
-    return seed or 1
+    return browser_fingerprint.seed_aligned_for_device_memory(seed or 3)
 
 
 def _read_profile_preferences(profile_path: Path) -> tuple[Path, dict[str, Any]]:
@@ -1501,6 +1502,17 @@ def apply_browser_profile_preferences(profile_path: Path, config: dict[str, Any]
     browser_fingerprint.apply_geolocation_preference(prefs, str(config.get("geolocation") or "ask"))
     if json.dumps(prefs, sort_keys=True) != before:
         _write_profile_preferences(prefs_path, prefs)
+
+
+def browser_google_search_extension_enabled() -> bool:
+    """是否加载内置 Google 默认搜索扩展（Ungoogled Chromium 默认不含 Google 搜索引擎）。
+
+    环境变量 PROXY_BRIDGE_BROWSER_GOOGLE_SEARCH_EXTENSION 设为 0 / false / no / off 时关闭；
+    若同时关闭窗口助手扩展且记录未勾选自定义扩展，启动命令行可完全省略 --load-extension 参数，
+    进一步减少未打包扩展的启动特征。
+    """
+    value = str(os.environ.get("PROXY_BRIDGE_BROWSER_GOOGLE_SEARCH_EXTENSION", "1")).strip().lower()
+    return value not in {"0", "false", "no", "off"}
 
 
 def ensure_google_search_extension() -> Path:
@@ -1956,8 +1968,9 @@ def default_browser_instance_options() -> dict[str, Any]:
     return {
         # 自由分组名，用于浏览器页筛选与批量操作，最长 40 字。
         "group": "",
-        # 指纹参数，字段含义见 browser_fingerprint.FINGERPRINT_FIELDS；时区与语言默认按出口 IP，
-        # macOS 上另外默认关闭 Canvas 与字体伪装，避免被检测站判定为 masking。
+        # 指纹参数，字段含义见 browser_fingerprint.FINGERPRINT_FIELDS；
+        # macOS 上默认语言跟随系统（避免 ICU/Intl 撕裂）并关闭 font、canvas、gpu 伪装
+        # （规避 Pixelscan masking 与 148+ GPU 伪装和真实高分屏/核数的交叉矛盾）。
         "fingerprint": browser_fingerprint.recommended_fingerprint_config(fingerprint_platform_token()),
         # 固定内核版本 ID；空字符串表示跟随「内核管理」中的默认版本。
         "kernel_version": "",
@@ -1973,8 +1986,8 @@ def default_browser_instance_options() -> dict[str, Any]:
 def host_matched_hardware_concurrency(fingerprint: Any) -> int:
     """macOS 上新建记录的 CPU 核心数默认值；返回 0 表示保持「由种子派生」。
 
-    fingerprint-chromium 在 macOS 上仍暴露真实显卡型号（如 Apple M4），种子派生的核心数
-    可能是 24、32 这类该芯片不存在的值，容易被判定为伪造。伪装成 macOS 时改为跟随本机核心数。
+    macOS 上浏览器仍暴露宿主真实屏幕分辨率与（关闭 GPU 伪装后的）真实 Apple Silicon 芯片，
+    种子派生的核心数可能与该芯片实际规格矛盾；伪装成 macOS 时改为跟随本机核心数（含 11/14/18 核等）。
     """
     if fingerprint_platform_token() != "macos" or not isinstance(fingerprint, dict):
         return 0
@@ -2348,10 +2361,7 @@ def regenerate_browser_fingerprints(payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"请先停止「{running[0].get('name') or '浏览器'}」再重新生成指纹")
             for instance in instances:
                 old_seed = safe_int(instance.get("fingerprint_seed"), 0)
-                seed = old_seed
-                while seed == old_seed:
-                    seed = secrets.randbelow(0x7FFFFFFE) + 1
-                instance["fingerprint_seed"] = seed
+                instance["fingerprint_seed"] = browser_fingerprint.random_fingerprint_seed(exclude=old_seed)
             saved = [dict(item) for item in instances]
             save_state(state)
     _push_browser_change("重新生成浏览器指纹")
@@ -4681,6 +4691,26 @@ def resolve_browser_kernel(kernel_version: str) -> tuple[str, str]:
     kernels = list_fingerprint_kernels()
     kernel_id = next((str(item["id"]) for item in kernels if str(item["path"]) == path), "")
     return kernel_id, path
+
+
+def resolve_kernel_runtime_version(kernel_id: str, executable: str = "") -> str:
+    """解析当前运行内核的四段版本号（如 148.0.7778.215），供 Chrome 品牌版本自动跟随内核。"""
+    for candidate in (kernel_id,):
+        version = browser_fingerprint.fingerprint_version_from_name(candidate)
+        if version and version.count(".") == 3:
+            return version
+    if kernel_id:
+        for item in list_fingerprint_kernels():
+            if str(item.get("id") or "") == kernel_id:
+                version = browser_fingerprint.fingerprint_version_from_name(str(item.get("version") or ""))
+                if version and version.count(".") == 3:
+                    return version
+                break
+    if executable:
+        version = browser_fingerprint.fingerprint_version_from_name(_app_bundle_version(executable))
+        if version and version.count(".") == 3:
+            return version
+    return ""
 
 
 def allow_lan_access(state: dict[str, Any]) -> bool:
@@ -9102,11 +9132,13 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
             browser_launch_exit_locale(node_id, local_port, config),
         )
         timezone = locale["timezone"]
-        # Linux worker 的 --lang 会同时设置 Intl 区域；「跟随系统」时交给 Broker 的默认 en-US。
+        # Linux worker 在 language 为空（跟随系统）时不传 --lang/--accept-lang，保持与本机一致的语义。
         language = locale["language"]
         accept_language = (
             browser_fingerprint.chromium_accept_languages(locale["accept_language"], language) if language else ""
         )
+        resolved_kernel_version = resolve_kernel_runtime_version(kernel_id)
+        effective_brand_version = browser_fingerprint.effective_brand_version(config, resolved_kernel_version)
         # worker 的 CHROME_CLI 按空白拆分参数；非 ASCII 等字符先做百分号编码，再交给 Broker 白名单复核。
         start_urls = [
             urllib.parse.quote(url, safe=":/?#[]@!$&()*+,;=%-._~")
@@ -9140,9 +9172,10 @@ def launch_remote_browser(payload: dict[str, Any]) -> dict[str, Any]:
                 "platform": config["platform"],
                 "platform_version": config["platform_version"],
                 "brand": config["brand"],
-                "brand_version": config["brand_version"],
+                "brand_version": effective_brand_version,
                 "hardware_concurrency": config["hardware_concurrency"],
                 "disable_spoofing": config["disable_spoofing"],
+                "webrtc_policy": config["webrtc_policy"],
                 "window_size": config["window_size"],
                 "extension_ids": extension_ids,
                 "start_urls": start_urls,
@@ -9405,11 +9438,13 @@ def _run_browser_launch(
     )
     configure_browser_profile_defaults(profile_path)
     apply_browser_profile_preferences(profile_path, config)
-    search_extension_path = ensure_google_search_extension()
+    extension_paths: list[str] = []
+    if browser_google_search_extension_enabled():
+        extension_paths.append(str(ensure_google_search_extension()))
     extension_ids = sync_profile_extensions(profile_path, list(instance.get("extensions") or []))
-    extension_paths = [str(search_extension_path)] + [
+    extension_paths.extend(
         str(profile_path / PROFILE_EXTENSIONS_DIR / extension_id) for extension_id in extension_ids
-    ]
+    )
     window_token = ""
     window_endpoint = browser_window_closed_endpoint() if browser_stop_on_last_window_enabled() else None
     if window_endpoint:
@@ -9422,6 +9457,8 @@ def _run_browser_launch(
     region = node.get("region") or node_region(node.get("name") or "", node.get("server") or "")
     locale = browser_fingerprint.resolve_locale(config, region_locale(region), exit_locale)
     timezone, language = locale["timezone"], locale["language"]
+    resolved_kernel_version = resolve_kernel_runtime_version(kernel_id, fp_chromium)
+    webrtc_switch = browser_fingerprint.webrtc_policy_switch(config)
     cdp_enabled = instance.get("cdp_enabled") is True
     if cdp_enabled:
         # 端口 0 让 Chromium 选择随机空闲端口，并把实际端口写入 Profile 的 DevToolsActivePort。
@@ -9438,14 +9475,14 @@ def _run_browser_launch(
             seed=seed,
             host_platform=fingerprint_platform_token(),
             locale=locale,
+            kernel_version=resolved_kernel_version,
         ),
-        # 使用代理时强制 WebRTC 只走代理,禁止非代理 UDP,防止通过 STUN 泄漏真实 IP。
-        # 用标准 Chromium 开关 --webrtc-ip-handling-policy + 枚举值(经内核二进制验证存在),
-        # 而非独立布尔开关 --disable-non-proxied-udp(该 build 中不存在,会被静默忽略)。
-        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        # WebRTC IP 策略（默认 disable_non_proxied_udp）：经内核二进制验证存在 --webrtc-ip-handling-policy，
+        # 非代理 UDP 被禁用以防 STUN 泄漏真实 IP；用户在配置中选择 default 时省略该开关。
+        *([webrtc_switch] if webrtc_switch else []),
         "--no-first-run",
         "--no-default-browser-check",
-        f"--load-extension={','.join(extension_paths)}",
+        *([f"--load-extension={','.join(extension_paths)}"] if extension_paths else []),
         f"--proxy-server={proxy}",
         *(["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"] if cdp_enabled else []),
         "--new-window",

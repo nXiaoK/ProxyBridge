@@ -630,8 +630,11 @@ class ParserTests(unittest.TestCase):
                 self.assertIn(f"--fingerprint-platform={app.fingerprint_platform_token()}", command)
                 self.assertIn("--webrtc-ip-handling-policy=disable_non_proxied_udp", command)
                 self.assertTrue(any(arg.startswith("--timezone=") for arg in command))
-                # 新记录在所有平台都按出口 IP 设置语言；出口查询失败时回退节点地区，同样下发 --lang。
-                self.assertTrue(any(arg.startswith("--lang=") for arg in command))
+                # macOS 新记录默认跟随系统语言（不传 --lang 避免 ICU/Intl 撕裂）；其他平台按出口 IP/节点地区下发 --lang。
+                if app.fingerprint_platform_token() == "macos":
+                    self.assertFalse(any(arg.startswith("--lang=") for arg in command))
+                else:
+                    self.assertTrue(any(arg.startswith("--lang=") for arg in command))
                 self.assertEqual(result["fingerprint_seed"], app.fingerprint_seed(f"{node_id}:{instance_id}"))
                 self.assertNotEqual(result["fingerprint_seed"], app.fingerprint_seed(node_id))
                 profile_arg = next(arg for arg in command if arg.startswith("--user-data-dir="))

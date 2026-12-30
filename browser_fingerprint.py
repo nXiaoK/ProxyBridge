@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import socket
 import struct
 import time
@@ -34,15 +35,28 @@ LOCALE_MODES = ("region", "exit_ip", "custom")
 # 语言另有 system：不传 --lang/--accept-lang，界面语言、navigator.language 与 Intl 区域都跟随系统。
 # macOS 版 Chromium 的 Intl 区域只认系统语言，改成其他语言会出现可被检测的不一致。
 LANGUAGE_MODES = ("system", *LOCALE_MODES)
-# macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 等检测站判定为 masking，推荐关闭。
-MACOS_DETECTION_FRIENDLY_DISABLED = ("canvas", "font")
+# macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 等检测站判定为 masking；
+# 148+ 内核在 macOS 上还会按种子伪造 GPU（如 Apple M2/M4），与真实 MacBook 屏幕分辨率及宿主核心数矛盾，
+# 因此 macOS 检测友好预设同时关闭 font、canvas、gpu 三项伪装（按 SPOOFING_SWITCHES 顺序排列）。
+MACOS_DETECTION_FRIENDLY_DISABLED = ("font", "canvas", "gpu")
 # 地理位置默认权限：block 写入 Profile 默认禁止；ask 保持 Chromium 默认询问。
 GEOLOCATION_MODES = ("ask", "block")
+# WebRTC IP 处理策略（对应 Chromium --webrtc-ip-handling-policy 开关）：
+# - disable_non_proxied_udp（默认）：禁用非代理 UDP，防止通过 STUN 泄漏真实公网/局域网 IP；
+#   代价是在普通 SOCKS5 代理下 WebRTC 候选列表为空。
+# - default_public_interface_only：仅暴露默认公网路由接口（允许 mDNS .local 候选）；
+#   仅建议在全局 TUN/VPN 下启用，普通 SOCKS5 代理下 STUN 可能泄漏真实 IP。
+# - default：不传策略开关，保持浏览器默认行为（存在真实 IP 泄漏风险，仅排障使用）。
+WEBRTC_POLICIES = ("disable_non_proxied_udp", "default_public_interface_only", "default")
 # CPU 核心数可选值；0 表示由指纹种子派生。
-HARDWARE_CONCURRENCY_CHOICES = (0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32)
+# 补充 11、14、18 以覆盖 Apple Silicon 常见核心数（如 M3 Pro 11/12 核、M3/M4 Pro/Max 14 核、18 核等）。
+HARDWARE_CONCURRENCY_CHOICES = (0, 2, 4, 6, 8, 10, 11, 12, 14, 16, 18, 20, 24, 32)
+# 31 位正整数指纹种子上限：取 3 的最大正倍数（2147483646），便于与 148+ deviceMemory 规则对齐。
+MAX_COMPLIANT_FINGERPRINT_SEED = (0x7FFFFFFF // 3) * 3
 
 PLATFORM_VERSION_PATTERN = re.compile(r"\d{1,3}(?:\.\d{1,5}){0,3}")
 BRAND_VERSION_PATTERN = re.compile(r"\d{1,4}(?:\.\d{1,6}){0,3}")
+FULL_FOUR_PART_VERSION_PATTERN = re.compile(r"(?<![\d.])(\d{2,4}\.\d+\.\d+\.\d+)(?![\d.])")
 TIMEZONE_PATTERN = re.compile(r"(?:UTC|[A-Za-z]{2,32}(?:/[A-Za-z0-9_+\-]{1,32}){1,2})")
 LANGUAGE_PATTERN = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}")
 ACCEPT_LANGUAGE_PATTERN = re.compile(r"[A-Za-z0-9,;=.*\-]{1,100}")
@@ -69,6 +83,7 @@ FINGERPRINT_FIELDS = (
     "language",
     "accept_language",
     "geolocation",
+    "webrtc_policy",
     "window_size",
 )
 
@@ -88,24 +103,29 @@ def legacy_fingerprint_config() -> dict[str, Any]:
         "language": "",
         "accept_language": "",
         "geolocation": "ask",
+        "webrtc_policy": "disable_non_proxied_udp",
         "window_size": "",
     }
 
 
 def recommended_fingerprint_config(host_platform: str = "") -> dict[str, Any]:
-    """新记录默认值：Chrome 品牌、按出口 IP 匹配时区与语言、默认禁止地理定位。
+    """新记录默认值：Chrome 品牌、按出口 IP 匹配时区、默认禁止地理定位与 WebRTC 非代理 UDP。
 
-    host_platform 为 macos 时关闭 Canvas 与字体伪装：实测 fingerprint-chromium 在 macOS 上这两项
-    会让 Pixelscan 判定为 masking。语言在所有平台都默认按出口 IP；macOS 上 Intl 区域只跟随系统语言，
-    需要规避这类不一致时可在配置里改为「跟随系统」或使用「一键应用检测友好设置」。
+    host_platform 为 macos 时：
+    1. 语言来源默认改为 system（跟随系统）：实测 macOS 版 Chromium 的 ICU/Intl 区域只认 Cocoa 系统语言
+       （LANG/LC_ALL 无效，-AppleLanguages 会被 Chromium 当作启动 URL 打开异常标签页），
+       改传 --lang 会导致 navigator.language 与 Intl 出现高置信语言撕裂。
+    2. 默认关闭 font、canvas、gpu 三项伪装：Canvas/字体噪声会被 Pixelscan 判定为 masking，
+       148+ 内核的 GPU 伪装（Apple M2/M4）又会与真实 Mac 屏幕分辨率及宿主核心数矛盾。
     """
     config = legacy_fingerprint_config()
     config.update(
         {
             "brand": "Chrome",
             "timezone_mode": "exit_ip",
-            "language_mode": "exit_ip",
+            "language_mode": "system" if host_platform == "macos" else "exit_ip",
             "geolocation": "block",
+            "webrtc_policy": "disable_non_proxied_udp",
         }
     )
     if host_platform == "macos":
@@ -188,6 +208,11 @@ def _field_value(name: str, value: Any) -> Any:
         text = str(value or "ask").strip().lower()
         if text not in GEOLOCATION_MODES:
             raise ValueError("地理位置只能是 ask 或 block")
+        return text
+    if name == "webrtc_policy":
+        text = str(value or "disable_non_proxied_udp").strip().lower()
+        if text not in WEBRTC_POLICIES:
+            raise ValueError("WebRTC 策略只能是 disable_non_proxied_udp、default_public_interface_only 或 default")
         return text
     if name == "window_size":
         text = str(value or "").strip().lower().replace("×", "x").replace("*", "x")
@@ -402,12 +427,73 @@ def chromium_accept_languages(value: str, language: str = "") -> str:
     return ",".join(items)
 
 
+def seed_aligned_for_device_memory(seed: int) -> int:
+    """将正 31 位指纹种子对齐为 3 的正倍数（范围 3..2147483646）。
+
+    实测 fingerprint-chromium 148+ 通过 `seed % 3` 依次选择 navigator.deviceMemory = 8 / 16 / 32；
+    而 W3C Device Memory 规范与真实 Chrome 上限为 8。将新生成的种子对齐为 3 的倍数，
+    即可在保留 7.15 亿独立种子空间的同时，保证 148+ 内核稳定上报符合规范的 deviceMemory = 8。
+    """
+    clamped = max(1, min(int(seed), 0x7FFFFFFF))
+    aligned = clamped - (clamped % 3)
+    return aligned if aligned >= 3 else 3
+
+
+def is_device_memory_compliant_seed(seed: int) -> bool:
+    """判断指纹种子在 fingerprint-chromium 148+ 中是否能命中符合 Chrome 规范上限的 deviceMemory=8。"""
+    try:
+        value = int(seed)
+    except (TypeError, ValueError):
+        return False
+    return value > 0 and value % 3 == 0
+
+
+def random_fingerprint_seed(exclude: int = 0) -> int:
+    """生成满足 deviceMemory=8 规范对齐（3 的正倍数）的新随机指纹种子。"""
+    slots = MAX_COMPLIANT_FINGERPRINT_SEED // 3
+    seed = exclude
+    while seed == exclude:
+        seed = (secrets.randbelow(slots) + 1) * 3
+    return seed
+
+
+def effective_brand_version(config: dict[str, Any], kernel_version: str = "") -> str:
+    """计算最终传给 --fingerprint-brand-version 的版本号。
+
+    - 用户显式填写了 brand_version 时原样使用；
+    - 仅当品牌为 Chrome 且留空时，若已知当前运行内核的四段版本号（如 148.0.7778.215），
+      自动补齐为该内核版本，避免内核按种子随机挑选不匹配的补丁号（如 .97）造成 UA-CH 瑕疵；
+    - Edge / Opera / Vivaldi 的版本号体系与 Chromium 不同，留空时不做自动套用。
+    """
+    brand = str(config.get("brand") or "")
+    if not brand:
+        return ""
+    explicit = str(config.get("brand_version") or "").strip()
+    if explicit:
+        return explicit
+    if brand != "Chrome" or not kernel_version:
+        return ""
+    match = FULL_FOUR_PART_VERSION_PATTERN.search(str(kernel_version))
+    return match.group(1) if match else ""
+
+
+def webrtc_policy_switch(config: dict[str, Any]) -> str:
+    """按配置返回 Chromium 的 --webrtc-ip-handling-policy 参数；为 default 时返回空字符串。"""
+    policy = str(config.get("webrtc_policy") or "disable_non_proxied_udp").strip().lower()
+    if policy not in WEBRTC_POLICIES:
+        policy = "disable_non_proxied_udp"
+    if policy == "default":
+        return ""
+    return f"--webrtc-ip-handling-policy={policy}"
+
+
 def fingerprint_switches(
     config: dict[str, Any],
     *,
     seed: int,
     host_platform: str,
     locale: dict[str, str],
+    kernel_version: str = "",
 ) -> list[str]:
     """把规范化后的配置转换为 fingerprint-chromium 命令行参数。"""
     switches = [
@@ -419,8 +505,9 @@ def fingerprint_switches(
         switches.append(f"--fingerprint-platform-version={config['platform_version']}")
     if config.get("brand"):
         switches.append(f"--fingerprint-brand={config['brand']}")
-        if config.get("brand_version"):
-            switches.append(f"--fingerprint-brand-version={config['brand_version']}")
+        brand_version = effective_brand_version(config, kernel_version)
+        if brand_version:
+            switches.append(f"--fingerprint-brand-version={brand_version}")
     if config.get("hardware_concurrency"):
         switches.append(f"--fingerprint-hardware-concurrency={int(config['hardware_concurrency'])}")
     if config.get("disable_spoofing"):

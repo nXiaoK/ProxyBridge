@@ -24,22 +24,32 @@ class FingerprintConfigTests(unittest.TestCase):
         self.assertEqual(recommended["timezone_mode"], "exit_ip")
         self.assertEqual(recommended["language_mode"], "exit_ip")
         self.assertEqual(recommended["geolocation"], "block")
+        self.assertEqual(recommended["webrtc_policy"], "disable_non_proxied_udp")
         changed = {key for key in legacy if legacy[key] != recommended[key]}
         self.assertEqual(changed, {"brand", "timezone_mode", "language_mode", "geolocation"})
-        # macOS：语言同样默认按出口 IP，仅默认关闭会被检测站识别的 Canvas 噪声与字体伪装。
+        # macOS：语言默认跟随系统避免 ICU/Intl 撕裂，同时默认关闭 font、canvas、gpu 三项伪装。
         mac = bf.recommended_fingerprint_config("macos")
-        self.assertEqual(mac["language_mode"], "exit_ip")
-        self.assertEqual(mac["disable_spoofing"], ["canvas", "font"])
+        self.assertEqual(mac["language_mode"], "system")
+        self.assertEqual(mac["disable_spoofing"], ["font", "canvas", "gpu"])
         self.assertEqual(bf.recommended_fingerprint_config("linux")["language_mode"], "exit_ip")
 
     def test_strict_patch_validation_merges_and_rejects_invalid_values(self) -> None:
         merged = bf.validate_fingerprint_patch(
-            {"platform": "Windows", "brand": "edge", "disable_spoofing": ["gpu", "canvas", "gpu"], "window_size": "1920×1080"},
+            {
+                "platform": "Windows",
+                "brand": "edge",
+                "hardware_concurrency": 14,
+                "disable_spoofing": ["gpu", "canvas", "gpu"],
+                "webrtc_policy": "default_public_interface_only",
+                "window_size": "1920×1080",
+            },
             base=bf.recommended_fingerprint_config(),
         )
         self.assertEqual(merged["platform"], "windows")
         self.assertEqual(merged["brand"], "Edge")
+        self.assertEqual(merged["hardware_concurrency"], 14)
         self.assertEqual(merged["disable_spoofing"], ["canvas", "gpu"])
+        self.assertEqual(merged["webrtc_policy"], "default_public_interface_only")
         self.assertEqual(merged["window_size"], "1920x1080")
         self.assertEqual(merged["timezone_mode"], "exit_ip")
 
@@ -49,6 +59,7 @@ class FingerprintConfigTests(unittest.TestCase):
             {"hardware_concurrency": 3},
             {"hardware_concurrency": True},
             {"disable_spoofing": ["webgl"]},
+            {"webrtc_policy": "allow_all"},
             {"timezone": "Not A Zone"},
             {"language": "english"},
             {"accept_language": "en-US;q=\"0.9\""},
@@ -64,6 +75,35 @@ class FingerprintConfigTests(unittest.TestCase):
     def test_brand_version_is_cleared_without_brand(self) -> None:
         merged = bf.validate_fingerprint_patch({"brand": "", "brand_version": "150.0.1.2"})
         self.assertEqual(merged["brand_version"], "")
+
+    def test_device_memory_seed_alignment_and_brand_version_auto_fill(self) -> None:
+        for raw in (1, 2, 3, 4, 389916827, 0x7FFFFFFF):
+            aligned = bf.seed_aligned_for_device_memory(raw)
+            self.assertTrue(bf.is_device_memory_compliant_seed(aligned))
+            self.assertGreaterEqual(aligned, 3)
+            self.assertLessEqual(aligned, 0x7FFFFFFF)
+        self.assertFalse(bf.is_device_memory_compliant_seed(389916827))
+        for _ in range(20):
+            generated = bf.random_fingerprint_seed(exclude=3)
+            self.assertNotEqual(generated, 3)
+            self.assertTrue(bf.is_device_memory_compliant_seed(generated))
+
+        chrome_cfg = bf.recommended_fingerprint_config("linux")
+        self.assertEqual(bf.effective_brand_version(chrome_cfg, "148.0.7778.215"), "148.0.7778.215")
+        self.assertEqual(bf.effective_brand_version({**chrome_cfg, "brand_version": "148.0.7778.99"}, "148.0.7778.215"), "148.0.7778.99")
+        self.assertEqual(bf.effective_brand_version({**chrome_cfg, "brand": "Edge"}, "148.0.7778.215"), "")
+        self.assertEqual(bf.effective_brand_version({**chrome_cfg, "brand": ""}, "148.0.7778.215"), "")
+        self.assertEqual(bf.effective_brand_version(chrome_cfg, "legacy"), "")
+
+        self.assertEqual(
+            bf.webrtc_policy_switch({"webrtc_policy": "disable_non_proxied_udp"}),
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        )
+        self.assertEqual(
+            bf.webrtc_policy_switch({"webrtc_policy": "default_public_interface_only"}),
+            "--webrtc-ip-handling-policy=default_public_interface_only",
+        )
+        self.assertEqual(bf.webrtc_policy_switch({"webrtc_policy": "default"}), "")
 
     def test_lenient_normalization_falls_back_per_field(self) -> None:
         normalized = bf.normalize_fingerprint_config(
@@ -147,6 +187,17 @@ class LaunchSwitchTests(unittest.TestCase):
             "--window-size=1600,900",
         ):
             self.assertIn(expected, switches)
+
+        # Chrome 品牌留空 brand_version 时自动跟随内核完整版本号。
+        auto_switches = bf.fingerprint_switches(
+            bf.recommended_fingerprint_config("linux"),
+            seed=9,
+            host_platform="linux",
+            locale=locale,
+            kernel_version="148.0.7778.215",
+        )
+        self.assertIn("--fingerprint-brand=Chrome", auto_switches)
+        self.assertIn("--fingerprint-brand-version=148.0.7778.215", auto_switches)
 
     def test_locale_resolution_sources(self) -> None:
         region = ("America/Los_Angeles", "en-US", "en-US,en;q=0.9")

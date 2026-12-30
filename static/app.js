@@ -4108,9 +4108,9 @@ function renderBrowserConfigFingerprint(mode, instance) {
     ? `<div class="browser-config-seed"><span>指纹种子</span><code>${escapeHtml(instance?.fingerprint_seed || "-")}</code><button class="row-button" type="button" data-action="regenerate-browser-fingerprint" data-instance="${escapeHtml(instance?.id || "")}" ${running ? "disabled title=\"停止后才能重新生成\"" : ""}>重新生成指纹</button></div><small class="browser-config-note">Canvas、WebGL、Audio、字体等特征由种子派生。重新生成后，已登录网站会把它视为一台新设备。</small>`
     : "";
   const textFields = keep ? "" : `${browserConfigField("平台版本", `<input name="platform_version" value="${value("platform_version")}" placeholder="留空使用内核默认值，例如 10.0.0">`)}${browserConfigField("品牌版本", `<input name="brand_version" value="${value("brand_version")}" placeholder="留空跟随内核版本">`)}${browserConfigField("窗口尺寸", `<input name="window_size" value="${value("window_size")}" placeholder="留空自动，例如 1920x1080">`)}`;
-  const disabled = new Set(mode === "create" ? (macLocalBrowser() ? browserConfig.DETECTION_FRIENDLY_DISABLED : []) : (fp.disable_spoofing || []));
+  const disabled = new Set(mode === "create" ? (macLocalBrowser() ? browserConfig.MACOS_DETECTION_FRIENDLY_DISABLED : []) : (fp.disable_spoofing || []));
   const presetHint = macLocalBrowser()
-    ? "实测 macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 等判定为 masking；关闭后同一台 Mac 上各环境的 Canvas 与字体相同，但与大量同型号 Mac 一致，GPU、音频等其他特征仍按种子区分。"
+    ? "实测 macOS 上 Canvas/字体伪装会被 Pixelscan 判定为 masking，148+ 的 GPU 伪装（Apple M2/M4）也易与真实 Mac 屏幕及核心数矛盾；关闭这三项后与同型号 Mac 高度自洽，音频、ClientRects 等仍按种子区分。"
     : "Canvas 噪声与字体伪装容易被检测站识别；关闭后同一台电脑上各环境的 Canvas 与字体相同，其他特征仍按种子区分。";
   const spoofing = keep
     ? browserConfigField("关闭伪装项", `<select name="spoofing_preset">${selectOptionsMarkup(browserConfig.SPOOFING_PRESET_OPTIONS, "", { keep: true })}</select>`, presetHint)
@@ -4124,14 +4124,15 @@ function renderBrowserConfigLocale(mode, instance) {
   const modes = keep ? browserConfig.LOCALE_MODE_OPTIONS.filter(([key]) => key !== "custom") : browserConfig.LOCALE_MODE_OPTIONS;
   const languageModes = keep ? browserConfig.LANGUAGE_MODE_OPTIONS.filter(([key]) => key !== "custom") : browserConfig.LANGUAGE_MODE_OPTIONS;
   const languageHint = macLocalBrowser()
-    ? "按出口 IP：启动前经该节点代理查询出口所在国家的语言，失败时回退到节点地区。macOS 上 Chromium 的 Intl 区域与日期格式只跟随系统语言，与出口语言不一致时可能被检测站识别；需要规避时可改为「跟随系统」。"
+    ? "macOS 上 Chromium 的 Intl 区域与日期格式只跟随系统语言，新建记录默认「跟随系统」以避免 navigator.language 与 Intl 撕裂；需要按出口匹配时请知悉存在语言不一致风险。"
     : "按出口 IP：启动前经该节点代理查询出口所在国家的语言，失败时回退到节点地区；跟随系统时不修改语言。";
+  const defaultLanguageMode = macLocalBrowser() ? "system" : "exit_ip";
   const current = (key, fallback) => mode === "create" ? fallback : (fp[key] ?? fallback);
   const runtime = instance?.runtime_locale && ACTIVE_BROWSER_STATUS.includes(instance.status)
     ? `<div class="core-upload-platform">当前生效：${escapeHtml(instance.runtime_locale.timezone || "")}（${escapeHtml(browserConfig.localeSourceLabel(instance.runtime_locale.timezone_source))}） · ${escapeHtml(instance.runtime_locale.language || "")}（${escapeHtml(browserConfig.localeSourceLabel(instance.runtime_locale.language_source))}）</div>`
     : "";
   const custom = keep ? "" : `${browserConfigField("自定义时区", `<input name="timezone" value="${escapeHtml(fp.timezone || "")}" placeholder="IANA 名称，例如 America/New_York">`)}${browserConfigField("自定义语言", `<input name="language" value="${escapeHtml(fp.language || "")}" placeholder="例如 en-US">`)}${browserConfigField("Accept-Language", `<input name="accept_language" value="${escapeHtml(fp.accept_language || "")}" placeholder="留空按语言生成，例如 en-US,en;q=0.9">`)}`;
-  return `<section data-config-panel="locale" hidden>${runtime}${browserConfigField("时区来源", `<select name="timezone_mode">${selectOptionsMarkup(modes, current("timezone_mode", "exit_ip"), { keep })}</select>`, "按出口 IP：启动前经该节点代理查询出口所在时区，失败时回退到节点地区。")}${browserConfigField("语言来源", `<select name="language_mode">${selectOptionsMarkup(languageModes, current("language_mode", "exit_ip"), { keep })}</select>`, languageHint)}${custom}${browserConfigField("地理位置权限", `<select name="geolocation">${selectOptionsMarkup(browserConfig.GEOLOCATION_OPTIONS, current("geolocation", "block"), { keep })}</select>`, "系统定位基于 Wi-Fi 等信号，不经过代理；建议禁止，避免暴露真实位置。")}</section>`;
+  return `<section data-config-panel="locale" hidden>${runtime}${browserConfigField("时区来源", `<select name="timezone_mode">${selectOptionsMarkup(modes, current("timezone_mode", "exit_ip"), { keep })}</select>`, "按出口 IP：启动前经该节点代理查询出口所在时区，失败时回退到节点地区。")}${browserConfigField("语言来源", `<select name="language_mode">${selectOptionsMarkup(languageModes, current("language_mode", defaultLanguageMode), { keep })}</select>`, languageHint)}${custom}${browserConfigField("地理位置权限", `<select name="geolocation">${selectOptionsMarkup(browserConfig.GEOLOCATION_OPTIONS, current("geolocation", "block"), { keep })}</select>`, "系统定位基于 Wi-Fi 等信号，不经过代理；建议禁止，避免暴露真实位置。")}${browserConfigField("WebRTC 策略", `<select name="webrtc_policy">${selectOptionsMarkup(browserConfig.WEBRTC_POLICY_OPTIONS, current("webrtc_policy", "disable_non_proxied_udp"), { keep })}</select>`, "推荐保持「禁止非代理 UDP」防止真实 IP 泄漏；仅在全局 TUN/VPN 环境且业务需要 WebRTC 候选时再放宽。")}</section>`;
 }
 
 function renderBrowserExtensionList(selectedIds) {
@@ -4203,6 +4204,53 @@ function showBrowserConfigError(message = "") {
   element.hidden = !message;
 }
 
+function effectiveBrowserKernelVersion(kernelId) {
+  const kernels = appState.fingerprint_kernels || [];
+  if (kernelId && kernelId !== browserConfig.KEEP) {
+    const matched = kernels.find((item) => item.id === kernelId);
+    return matched?.version || matched?.id || kernelId;
+  }
+  const fallback = kernels.find((item) => item.default) || kernels[0];
+  return fallback?.version || fallback?.id || "";
+}
+
+function refreshBrowserConfigWarnings() {
+  const container = $("#browserConfigWarnings");
+  if (!container || !browserConfigState || browserConfigState.mode === "rebind" || browserConfigState.mode === "batch") {
+    if (container) {
+      container.hidden = true;
+      container.innerHTML = "";
+    }
+    return;
+  }
+  const { values } = readBrowserConfigForm();
+  const instance = browserConfigState.mode === "edit" ? browserInstanceById(browserConfigState.instanceIds[0]) : null;
+  const warnings = browserConfig.analyzeFingerprintWarnings({
+    fingerprint: {
+      platform: values.platform,
+      brand: values.brand,
+      brand_version: values.brand_version,
+      language_mode: values.language_mode,
+      webrtc_policy: values.webrtc_policy,
+      disable_spoofing: values.disable_spoofing || [],
+    },
+    seed: instance?.fingerprint_seed || 0,
+    kernelVersion: effectiveBrowserKernelVersion(values.kernel_version),
+    hostPlatform: appState.platform?.fingerprint_platform || "",
+    remoteBrowser: remoteBrowserEnabled(),
+  });
+  if (!warnings.length) {
+    container.hidden = true;
+    container.innerHTML = "";
+    return;
+  }
+  const levelLabel = { high: "高风险", medium: "注意", low: "提示" };
+  container.innerHTML = warnings
+    .map((item) => `<div class="browser-config-warning is-${escapeHtml(item.level)}"><strong>${escapeHtml(levelLabel[item.level] || "提示")}</strong><span>${escapeHtml(item.message)}</span></div>`)
+    .join("");
+  container.hidden = false;
+}
+
 function openBrowserConfig(mode, { instanceIds = [], nodeId = "", trigger = null, tab = "basic" } = {}) {
   if (!browserEnabled()) throw new Error("当前运行模式不提供浏览器功能");
   const instance = mode === "edit" ? browserInstanceById(instanceIds[0]) : null;
@@ -4229,6 +4277,7 @@ function openBrowserConfig(mode, { instanceIds = [], nodeId = "", trigger = null
   });
   $("#browserConfigTabs").hidden = mode === "rebind";
   $("#browserConfigBody").innerHTML = [
+    mode === "rebind" || mode === "batch" ? "" : `<div id="browserConfigWarnings" class="browser-config-warnings" hidden></div>`,
     renderBrowserConfigBasic(mode, instance),
     mode === "rebind" ? "" : renderBrowserConfigFingerprint(mode, instance),
     mode === "rebind" ? "" : renderBrowserConfigLocale(mode, instance),
@@ -4237,6 +4286,7 @@ function openBrowserConfig(mode, { instanceIds = [], nodeId = "", trigger = null
   ].join("");
   showBrowserConfigError();
   setBrowserConfigTab(tab);
+  refreshBrowserConfigWarnings();
   const modal = $("#browserConfigModal");
   const recordsModal = $("#browserRecordModal");
   modal.dataset.returnToBrowserRecords = recordsModal.hidden ? "false" : "true";
@@ -4305,6 +4355,7 @@ function readBrowserConfigForm() {
     language: value("language"),
     accept_language: value("accept_language"),
     geolocation: value("geolocation"),
+    webrtc_policy: value("webrtc_policy"),
     kernel_version: value("kernel_version"),
     spoofing_preset: value("spoofing_preset"),
     cdp_enabled: batch ? value("cdp_enabled") : checked("cdp_enabled"),
@@ -5324,17 +5375,33 @@ async function handleAction(event) {
       await batchDeleteSelectedBrowsers();
     } else if (action === "apply-detection-preset") {
       const form = $("#browserConfigForm");
+      const presetDisabled = macLocalBrowser()
+        ? browserConfig.MACOS_DETECTION_FRIENDLY_DISABLED
+        : browserConfig.DETECTION_FRIENDLY_DISABLED;
       form.querySelectorAll('[name="disable_spoofing"]').forEach((input) => {
-        input.checked = browserConfig.DETECTION_FRIENDLY_DISABLED.includes(input.value);
+        input.checked = presetDisabled.includes(input.value);
       });
       const languageMode = form.querySelector('[name="language_mode"]');
       if (languageMode && macLocalBrowser()) languageMode.value = "system";
-      showToast(macLocalBrowser() ? "已关闭 Canvas 与字体伪装，语言改为跟随系统；保存后重启浏览器生效" : "已关闭 Canvas 与字体伪装；保存后重启浏览器生效");
+      const cores = form.querySelector('[name="hardware_concurrency"]');
+      const hostCores = String(appState.platform?.browser_default_hardware_concurrency || 0);
+      if (cores && macLocalBrowser() && hostCores !== "0" && cores.value === "0") {
+        cores.value = hostCores;
+      }
+      const webrtcPolicy = form.querySelector('[name="webrtc_policy"]');
+      if (webrtcPolicy) webrtcPolicy.value = "disable_non_proxied_udp";
+      refreshBrowserConfigWarnings();
+      showToast(
+        macLocalBrowser()
+          ? "已关闭字体、Canvas 与 GPU 伪装，语言改为跟随系统并匹配本机核心数；保存后重启浏览器生效"
+          : "已关闭 Canvas 与字体伪装；保存后重启浏览器生效",
+      );
     } else if (action === "regenerate-browser-fingerprint") {
       if (await regenerateBrowserFingerprints([button.dataset.instance])) {
         const instance = browserInstanceById(button.dataset.instance);
         const seed = button.closest(".browser-config-seed")?.querySelector("code");
         if (seed && instance) seed.textContent = String(instance.fingerprint_seed || "-");
+        refreshBrowserConfigWarnings();
       }
     } else if (action === "open-fingerprint-check") {
       await openFingerprintCheck(button.dataset.instance, button.dataset.site);
@@ -6265,13 +6332,21 @@ document.addEventListener("click", (event) => {
 });
 $("#browserConfigForm").addEventListener("change", (event) => {
     // 新建时预选的本机核心数只适用于伪装成本机系统；改成其他系统后恢复「随种子」。
-    if (browserConfigState?.mode !== "create" || event.target.name !== "platform") return;
-    const cores = event.currentTarget.elements.hardware_concurrency;
-    const hostCores = String(appState.platform?.browser_default_hardware_concurrency || 0);
-    if (!cores || hostCores === "0") return;
-    const hostPlatform = ["auto", "macos"].includes(event.target.value);
-    if (!hostPlatform && cores.value === hostCores) cores.value = "0";
-    else if (hostPlatform && cores.value === "0") cores.value = hostCores;
+    if (browserConfigState?.mode === "create" && event.target.name === "platform") {
+      const cores = event.currentTarget.elements.hardware_concurrency;
+      const hostCores = String(appState.platform?.browser_default_hardware_concurrency || 0);
+      if (cores && hostCores !== "0") {
+        const hostPlatform = ["auto", "macos"].includes(event.target.value);
+        if (!hostPlatform && cores.value === hostCores) cores.value = "0";
+        else if (hostPlatform && cores.value === "0") cores.value = hostCores;
+      }
+    }
+    refreshBrowserConfigWarnings();
+  });
+  $("#browserConfigForm").addEventListener("input", (event) => {
+    if (["brand_version", "platform_version"].includes(event.target?.name)) {
+      refreshBrowserConfigWarnings();
+    }
   });
   $("#browserConfigTabs").addEventListener("click", (event) => {
     const tab = event.target.closest("[data-config-tab]");

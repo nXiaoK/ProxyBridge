@@ -140,9 +140,11 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         command = self.launch(new_record["id"], lambda _port: exit_info)
         self.assertEqual(self.lookup_calls, 1)
         self.assertIn("--fingerprint-brand=Chrome", command)
+        self.assertIn("--fingerprint-brand-version=150.0.7871.186", command)
         self.assertIn("--timezone=America/New_York", command)
         self.assertIn("--lang=en-US", command)
         self.assertIn("--accept-lang=en-US,en", command)
+        self.assertEqual(new_record["fingerprint_seed"] % 3, 0)
         self.assertNotIn("--remote-debugging-port=0", command)
         record = next(item for item in app.load_state()["browser_instances"] if item["id"] == new_record["id"])
         self.assertEqual(record["runtime_kernel"], "150.0.7871.186")
@@ -212,6 +214,11 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
             defaulted = app.create_browser_instances({"node_id": "node-us"})
         self.assertEqual(seeded["instances"][0]["fingerprint"]["hardware_concurrency"], 0)
         self.assertEqual(defaulted["instances"][0]["fingerprint"]["hardware_concurrency"], 10)
+        with mock.patch.object(app, "host_os_token", return_value="darwin"), mock.patch.object(
+            app.os, "cpu_count", return_value=14
+        ):
+            fourteen = app.create_browser_instance_record(state, "node-us")
+        self.assertEqual(fourteen["fingerprint"]["hardware_concurrency"], 14)
         with mock.patch.object(app, "host_os_token", return_value="linux"), mock.patch.object(
             app.os, "cpu_count", return_value=10
         ):
@@ -255,7 +262,7 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
             record = next(item for item in app.load_state()["browser_instances"] if item["id"] == third["id"])
             self.assertEqual(record["runtime_locale"]["timezone_source"], "exit_ip")
 
-    def test_macos_new_records_use_exit_language_and_skip_detectable_spoofing(self) -> None:
+    def test_macos_new_records_use_system_language_and_skip_detectable_spoofing(self) -> None:
         self.install_stub_kernel()
         state = app.empty_state()
         state["nodes"] = [{"id": "node-us", "name": "US", "region": "美国", "protocol": "vless"}]
@@ -264,13 +271,45 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
             state["browser_instances"] = [record]
             app.save_state(state)
             command = self.launch(record["id"], lambda _port: {"ip": "1.1.1.1", "region_code": "US", "timezone": "America/Chicago"})
-        self.assertEqual(record["fingerprint"]["language_mode"], "exit_ip")
-        self.assertIn("--disable-spoofing=font,canvas", command)
+        self.assertEqual(record["fingerprint"]["language_mode"], "system")
+        self.assertIn("--disable-spoofing=font,canvas,gpu", command)
+        self.assertIn("--fingerprint-brand=Chrome", command)
+        self.assertIn("--fingerprint-brand-version=150.0.7871.186", command)
         self.assertIn("--timezone=America/Chicago", command)
-        self.assertIn("--lang=en-US", command)
-        self.assertIn("--accept-lang=en-US,en", command)
+        self.assertFalse(any(arg.startswith(("--lang=", "--accept-lang=")) for arg in command))
         saved = app.load_state()["browser_instances"][0]
-        self.assertEqual(saved["runtime_locale"]["language_source"], "exit_ip")
+        self.assertEqual(saved["runtime_locale"]["language_source"], "system")
+
+    def test_webrtc_policy_and_optional_builtin_extensions(self) -> None:
+        self.install_stub_kernel()
+        state = app.empty_state()
+        state["nodes"] = [{"id": "node-us", "name": "US", "region": "美国", "protocol": "vless"}]
+        relaxed = app.create_browser_instance_record(
+            state,
+            "node-us",
+            {"fingerprint": {**app.browser_fingerprint.recommended_fingerprint_config("linux"), "webrtc_policy": "default"}},
+        )
+        public_only = app.create_browser_instance_record(
+            state,
+            "node-us",
+            {
+                "fingerprint": {
+                    **app.browser_fingerprint.recommended_fingerprint_config("linux"),
+                    "webrtc_policy": "default_public_interface_only",
+                }
+            },
+        )
+        state["browser_instances"] = [relaxed, public_only]
+        app.save_state(state)
+        with (
+            mock.patch.object(app, "host_os_token", return_value="linux"),
+            mock.patch.dict(os.environ, {"PROXY_BRIDGE_BROWSER_GOOGLE_SEARCH_EXTENSION": "0"}),
+        ):
+            cmd_relaxed = self.launch(relaxed["id"], lambda _port: {"ip": "1.1.1.1", "region_code": "US"})
+            cmd_public = self.launch(public_only["id"], lambda _port: {"ip": "1.1.1.1", "region_code": "US"})
+        self.assertFalse(any(arg.startswith("--webrtc-ip-handling-policy=") for arg in cmd_relaxed))
+        self.assertFalse(any(arg.startswith("--load-extension=") for arg in cmd_relaxed))
+        self.assertIn("--webrtc-ip-handling-policy=default_public_interface_only", cmd_public)
 
     def test_exit_lookup_failure_falls_back_to_region_and_cdp_flag_is_added(self) -> None:
         self.install_stub_kernel()
@@ -464,6 +503,7 @@ class BrowserEnvironmentFeatureTests(unittest.TestCase):
         app.regenerate_browser_fingerprints({"instance_ids": [ids[0]]})
         after = next(item for item in app.load_state()["browser_instances"] if item["id"] == ids[0])
         self.assertNotEqual(after["fingerprint_seed"], before)
+        self.assertEqual(after["fingerprint_seed"] % 3, 0)
         state = app.load_state()
         state["browser_instances"][1]["status"] = "running"
         app.save_state(state)
@@ -783,8 +823,11 @@ class BrokerFingerprintPayloadTests(unittest.TestCase):
                 platform="windows",
                 brand="Chrome",
                 brand_version="150.0.7871.186",
-                hardware_concurrency=8,
+                hardware_concurrency=14,
                 disable_spoofing=["gpu", "audio"],
+                webrtc_policy="default_public_interface_only",
+                language="",
+                accept_language="",
                 window_size="1600x900",
                 extension_ids=["abcdef0123456789"],
                 start_urls=["https://www.browserscan.net/?a=1"],
@@ -793,15 +836,19 @@ class BrokerFingerprintPayloadTests(unittest.TestCase):
         switches = browser_broker._worker_fingerprint_switches(values)
         self.assertIn("--fingerprint-platform=windows", switches)
         self.assertIn("--fingerprint-brand=Chrome", switches)
+        self.assertIn("--fingerprint-hardware-concurrency=14", switches)
         self.assertIn("--disable-spoofing=audio,gpu", switches)
         self.assertIn("--window-size=1600,900", switches)
         self.assertIn("--load-extension=/config/browser-profile/ProxyBridgeExtensions/abcdef0123456789", switches)
+        self.assertFalse(any(arg.startswith(("--lang=", "--accept-lang=")) for arg in switches))
+        self.assertEqual(values["webrtc_policy"], "default_public_interface_only")
         self.assertEqual(values["start_urls"], ["https://www.browserscan.net/?a=1"])
         for overrides in (
             {"platform": "android"},
             {"brand": "Firefox"},
             {"hardware_concurrency": 3},
             {"disable_spoofing": ["webgl"]},
+            {"webrtc_policy": "allow_all"},
             {"window_size": "1x1"},
             {"extension_ids": ["../../etc"]},
             {"start_urls": ["https://a.test/ --remote-debugging-port=9222"]},

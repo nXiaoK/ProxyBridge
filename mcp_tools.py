@@ -562,7 +562,7 @@ def register_proxybridge_mcp(server: mcp_protocol.McpServer, adapter: McpBackend
                     "name": {"type": "string", "description": "浏览器名称"},
                     "label": {"type": "string", "description": "备注标签"},
                     "group": {"type": "string", "description": "分组名"},
-                    "fingerprint": {"type": "object", "description": "可选指纹配置覆盖（platform/brand/window_size/timezone_mode/language_mode 等）"},
+                    "fingerprint": {"type": "object", "description": "可选指纹配置覆盖（platform/brand/brand_version/hardware_concurrency/disable_spoofing/window_size/timezone_mode/language_mode/geolocation/webrtc_policy 等）"},
                     "start_urls": {"type": "array", "items": {"type": "string"}, "description": "每次启动自动打开的 http(s) 网址"},
                     "cdp_enabled": {"type": "boolean", "description": "是否启用本机 CDP 调试端口（默认开启以支持 Computer Use）"},
                     "auto_launch": {"type": "boolean", "default": False, "description": "创建后是否立即启动并等待 CDP 就绪"},

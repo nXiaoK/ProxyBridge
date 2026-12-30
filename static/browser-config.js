@@ -27,17 +27,27 @@
   ];
   // 语言另有「跟随系统」：macOS 版 Chromium 的 Intl 区域只认系统语言，改成其他语言会被检测站识破。
   const LANGUAGE_MODE_OPTIONS = [["system", "跟随系统"], ...LOCALE_MODE_OPTIONS];
-  // 批量修改「关闭伪装项」的预设；canvas,font 为 macOS 上通过 Pixelscan 的推荐组合。
+  // 批量修改「关闭伪装项」的预设；
+  // macOS 上 148+ 内核默认伪造 GPU（如 Apple M2/M4），易与真实 Mac 屏幕及核心数矛盾，推荐同时关闭 font/canvas/gpu。
   const SPOOFING_PRESET_OPTIONS = [
-    ["canvas,font", "关闭 Canvas 与字体伪装（检测友好）"],
+    ["font,canvas,gpu", "关闭字体、Canvas 与 GPU 伪装（macOS 检测友好）"],
+    ["canvas,font", "关闭 Canvas 与字体伪装（通用检测友好）"],
     ["none", "全部伪装开启"],
   ];
   const DETECTION_FRIENDLY_DISABLED = ["canvas", "font"];
+  const MACOS_DETECTION_FRIENDLY_DISABLED = ["font", "canvas", "gpu"];
   const GEOLOCATION_OPTIONS = [
     ["block", "禁止"],
     ["ask", "询问"],
   ];
-  const HARDWARE_OPTIONS = [0, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32].map((value) => [String(value), value ? `${value} 核` : "随种子"]);
+  // WebRTC IP 处理策略（对应 --webrtc-ip-handling-policy）：默认禁用非代理 UDP 以防 STUN 泄漏真实 IP。
+  const WEBRTC_POLICY_OPTIONS = [
+    ["disable_non_proxied_udp", "禁止非代理 UDP（推荐，防真实 IP 泄漏）"],
+    ["default_public_interface_only", "仅默认公网接口 / 允许 mDNS（仅全局 VPN 可用）"],
+    ["default", "浏览器默认（可能泄漏真实 IP）"],
+  ];
+  // CPU 核心数可选值，含 Apple Silicon 常见 11/14/18 核（M3/M4 Pro/Max）。
+  const HARDWARE_OPTIONS = [0, 2, 4, 6, 8, 10, 11, 12, 14, 16, 18, 20, 24, 32].map((value) => [String(value), value ? `${value} 核` : "随种子"]);
   const SPOOFING_OPTIONS = [
     ["canvas", "Canvas"],
     ["audio", "Audio"],
@@ -77,7 +87,92 @@
     ].filter(Boolean);
     if (fp.language_mode === "system") parts.push("语言跟随系统");
     if (fp.geolocation === "block") parts.push("禁止定位");
+    if (fp.webrtc_policy && fp.webrtc_policy !== "disable_non_proxied_udp") parts.push("WebRTC 放宽");
     return parts.join(" · ");
+  }
+
+  function parseMajorVersion(value) {
+    const match = String(value || "").match(/(?:^|[^\d.])(\d{2,4})\.\d+/);
+    return match ? Number(match[1]) : 0;
+  }
+
+  // fingerprint-chromium 148+ 按 seed % 3 选取 deviceMemory = 8 / 16 / 32；3 的倍数可保证上报符合 Chrome 上限的 8。
+  function isDeviceMemoryCompliantSeed(seed) {
+    const num = Number(seed);
+    return Number.isInteger(num) && num > 0 && num % 3 === 0;
+  }
+
+  // 对当前表单或已有记录做指纹一致性冲突体检，提前暴露常见检测破绽。
+  function analyzeFingerprintWarnings({
+    fingerprint = {},
+    seed = 0,
+    kernelVersion = "",
+    hostPlatform = "",
+    remoteBrowser = false,
+  } = {}) {
+    const warnings = [];
+    const fp = fingerprint && typeof fingerprint === "object" ? fingerprint : {};
+    const runtimePlatform = remoteBrowser ? "linux" : String(hostPlatform || "").toLowerCase();
+    const platform = String(fp.platform || "auto").toLowerCase();
+    const effectivePlatform = platform === "auto" || platform === KEEP ? runtimePlatform : platform;
+    const languageMode = String(fp.language_mode || "").toLowerCase();
+    const webrtcPolicy = String(fp.webrtc_policy || "disable_non_proxied_udp").toLowerCase();
+    const disabled = new Set(Array.isArray(fp.disable_spoofing) ? fp.disable_spoofing.map((item) => String(item).toLowerCase()) : []);
+    const kernelMajor = parseMajorVersion(kernelVersion);
+
+    if (!remoteBrowser && runtimePlatform === "macos" && languageMode && languageMode !== "system" && languageMode !== KEEP) {
+      warnings.push({
+        level: "high",
+        code: "macos_intl_mismatch",
+        message: "macOS 版 Chromium 的 Intl 区域只跟随系统语言，当前语言设置易造成 navigator.language 与 Intl 不一致，建议改为「跟随系统」。",
+      });
+    }
+    const seedNum = Number(seed);
+    if (Number.isInteger(seedNum) && seedNum > 0 && kernelMajor >= 148 && !isDeviceMemoryCompliantSeed(seedNum)) {
+      warnings.push({
+        level: "high",
+        code: "device_memory_seed",
+        message: "当前指纹种子在 148+ 内核上会使 navigator.deviceMemory 上报 16 或 32（超出真实 Chrome 上限 8），建议停止后点击「重新生成指纹」修复。",
+      });
+    }
+    if (
+      !remoteBrowser
+      && runtimePlatform === "macos"
+      && effectivePlatform === "macos"
+      && Array.isArray(fp.disable_spoofing)
+      && !disabled.has("gpu")
+    ) {
+      warnings.push({
+        level: "medium",
+        code: "macos_gpu_mismatch",
+        message: "148+ 内核在 macOS 上默认按种子伪造 GPU（如 Apple M2/M4），易与真实 Mac 屏幕分辨率及 CPU 核心数矛盾，建议关闭「WebGL / GPU」伪装。",
+      });
+    }
+    if (runtimePlatform && platform && platform !== "auto" && platform !== KEEP && platform !== runtimePlatform) {
+      warnings.push({
+        level: "medium",
+        code: "cross_platform_spoof",
+        message: "操作系统伪装与当前运行环境不同，系统字体与图形特征仍来自宿主系统，可能被深度检测站识别。",
+      });
+    }
+    if (webrtcPolicy && webrtcPolicy !== "disable_non_proxied_udp" && webrtcPolicy !== KEEP) {
+      warnings.push({
+        level: "medium",
+        code: "webrtc_leak_risk",
+        message: "放宽 WebRTC 策略后，普通 SOCKS5 代理下的 STUN 请求可能绕过代理泄漏真实公网 IP，仅建议在全局 TUN/VPN 下使用。",
+      });
+    }
+    const brand = String(fp.brand || "");
+    const brandVersion = String(fp.brand_version || "").trim();
+    const brandMajor = parseMajorVersion(brandVersion);
+    if (brand === "Chrome" && brandVersion && kernelMajor > 0 && brandMajor > 0 && brandMajor !== kernelMajor) {
+      warnings.push({
+        level: "low",
+        code: "chrome_brand_version_mismatch",
+        message: `手动填写的 Chrome 品牌主版本（${brandMajor}）与当前内核主版本（${kernelMajor}）不一致；留空将自动跟随内核完整版本号。`,
+      });
+    }
+    return warnings;
   }
 
   function localeSourceLabel(source) {
@@ -139,7 +234,7 @@
     if (!batch && values.name !== undefined) payload.name = text(values.name);
     if (values.label !== undefined && !keep(values.label) && (!batch || values.labelEnabled)) payload.label = text(values.label);
     if (values.group !== undefined && !keep(values.group) && (!batch || values.groupEnabled)) payload.group = text(values.group);
-    for (const key of ["platform", "brand", "timezone_mode", "language_mode", "geolocation"]) {
+    for (const key of ["platform", "brand", "timezone_mode", "language_mode", "geolocation", "webrtc_policy"]) {
       if (values[key] !== undefined && !keep(values[key])) fingerprint[key] = text(values[key]);
     }
     if (values.hardware_concurrency !== undefined && !keep(values.hardware_concurrency)) {
@@ -177,13 +272,17 @@
     LANGUAGE_MODE_OPTIONS,
     SPOOFING_PRESET_OPTIONS,
     DETECTION_FRIENDLY_DISABLED,
+    MACOS_DETECTION_FRIENDLY_DISABLED,
     GEOLOCATION_OPTIONS,
+    WEBRTC_POLICY_OPTIONS,
     HARDWARE_OPTIONS,
     SPOOFING_OPTIONS,
     optionLabel,
     isActive,
     fingerprintOf,
     fingerprintSummary,
+    isDeviceMemoryCompliantSeed,
+    analyzeFingerprintWarnings,
     localeSourceLabel,
     cdpEndpoint,
     parseLines,

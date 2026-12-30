@@ -165,13 +165,14 @@ outputs/ProxyBridgeMenuBar.app
 
 | 配置 | 取值与说明 |
 |---|---|
-| 指纹种子 | 每条记录固定一个 `--fingerprint` 种子，Canvas、WebGL、Audio、字体等特征由它派生。「重新生成指纹」会换一个随机种子，已登录网站会把它视为新设备。 |
+| 指纹种子 | 每条记录固定一个 `--fingerprint` 种子，Canvas、WebGL、Audio、字体等特征由它派生。新建与「重新生成指纹」生成的种子会自动对齐为 3 的正倍数，保证 `fingerprint-chromium` 148+ 稳定上报符合 Chrome 规范上限的 `navigator.deviceMemory = 8`（避免随机抽到 16/32）。重新生成后，已登录网站会把它视为新设备。 |
 | 操作系统 | `跟随系统`（本机为宿主系统，Docker worker 为 Linux）或 Windows / macOS / Linux。与真实系统不同的平台仍使用真实系统的字体，可能被识别为不一致。 |
-| 浏览器品牌 | Chrome（新记录默认）、Edge、Opera、Vivaldi 或 Chromium（内核默认）；可选填品牌版本，留空跟随内核版本。 |
-| CPU 核心数 / 平台版本 / 窗口尺寸 | 留空或「随种子」时由内核决定；窗口尺寸格式为 `宽x高`。 |
-| 关闭伪装项 | Canvas、Audio、字体、ClientRects、WebGL/GPU，需要内核 144 及以上。实测 macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 判定为「Masking detected」，因此 macOS 新建记录默认关闭这两项；关闭后同一台 Mac 上各环境的 Canvas 与字体相同（与大量同型号 Mac 一致），GPU 型号、音频、ClientRects 仍按种子区分。配置弹窗中的「一键应用检测友好设置」与批量配置可把已有记录改成该组合。 |
-| 时区 / 语言来源 | `按出口 IP`（新记录默认）：启动前经该节点代理访问 `ipwho.is` 查询出口时区与国家，结果按节点缓存 10 分钟，查询失败时回退到节点地区；`按节点地区`：使用节点名识别的地区表；`自定义`：手动填写 IANA 时区、语言与 Accept-Language。语言另有 `跟随系统`：不传语言参数，界面语言、`navigator.language`、`Intl` 区域与 Accept-Language 都使用系统设置。所有平台新建记录的时区与语言都默认按出口 IP。macOS 版 Chromium 的 `Intl` 区域与日期格式只跟随系统语言，语言与系统不同时会出现可被检测的不一致；需要规避时可改为「跟随系统」，或使用「一键应用检测友好设置」（macOS 上会同时把语言改为跟随系统）。 |
+| 浏览器品牌 | Chrome（新记录默认）、Edge、Opera、Vivaldi 或 Chromium（内核默认）；品牌为 Chrome 且品牌版本留空时，启动自动补齐当前运行内核的完整四段版本号（如 `148.0.7778.215`），确保 UA-CH 与内核一致。 |
+| CPU 核心数 / 平台版本 / 窗口尺寸 | 留空或「随种子」时由内核决定（macOS 新建记录默认跟随本机核心数，支持 Apple Silicon 常见的 11/14/18 核等）；窗口尺寸格式为 `宽x高`。 |
+| 关闭伪装项 | Canvas、Audio、字体、ClientRects、WebGL/GPU，需要内核 144 及以上。实测 macOS 上 Canvas 噪声与字体伪装会被 Pixelscan 判定为「Masking detected」，且 148+ 的 GPU 伪装（Apple M2/M4）易与真实 Mac 屏幕分辨率及宿主核心数矛盾，因此 macOS 新建记录默认关闭 `font`、`canvas`、`gpu` 三项；音频、ClientRects 等仍按种子区分。配置弹窗中的「一键应用检测友好设置」与批量配置可把已有记录改成该组合。 |
+| 时区 / 语言来源 | 时区默认 `按出口 IP`：启动前经该节点代理访问 `ipwho.is` 查询出口时区与国家，结果按节点缓存 10 分钟，查询失败时回退到节点地区；`按节点地区`：使用节点名识别的地区表；`自定义`：手动填写 IANA 时区、语言与 Accept-Language。语言另有 `跟随系统`：不传语言参数，界面语言、`navigator.language`、`Intl` 区域与 Accept-Language 都使用系统设置。macOS 版 Chromium 的 `Intl` 区域与日期格式只跟随系统语言，因此 macOS 新建记录默认使用「跟随系统」（Windows / Linux 仍默认按出口 IP），并在配置弹窗提供冲突实时提醒。 |
 | 地理位置权限 | `禁止`（新记录默认）写入 Profile 默认权限，避免系统 / Wi-Fi 定位绕过代理暴露真实位置；`询问` 保持 Chromium 默认行为。 |
+| WebRTC 策略 | 默认 `禁止非代理 UDP`（`--webrtc-ip-handling-policy=disable_non_proxied_udp`），防止 STUN 绕过代理泄漏真实 IP；另可选 `default_public_interface_only` 或 `default`（仅建议在全局 TUN/VPN 环境且业务需要 WebRTC 候选时使用）。 |
 | 内核版本 | 跟随默认版本，或固定某个已安装版本；固定版本缺失时启动会报错，不会悄悄换内核。 |
 | 扩展 | 从扩展库勾选。启动时扩展复制到 Profile 内的 `ProxyBridgeExtensions/`，随 Profile 一起同步，Docker worker 同样可用。 |
 | 启动网址 | 每次启动打开的 http(s) 地址，最多 10 个；留空则首次打开出口检测页、之后打开空白页。 |
@@ -184,7 +185,7 @@ outputs/ProxyBridgeMenuBar.app
 - 订阅刷新导致节点 ID 变化（例如机场修改了参数）时，绑定的浏览器记录与 Profile 会保留，原节点在节点列表中显示为「已从订阅移除 · 仅为浏览器记录保留」，换绑或删除最后一条记录后自动清理。手动删除订阅时默认同样保留，只有在确认框中勾选后才会连同 Profile 永久删除。
 - macOS 上点击窗口左上角红色按钮关闭浏览器的最后一个窗口后，Chromium 默认仍驻留在 Dock；ProxyBridge 会为本机浏览器加载「ProxyBridge Window Helper」扩展，窗口全部关闭时立即通知控制台，按「停止」同样的流程结束浏览器（保留本地代理，并按设置自动上传 Profile），列表状态随之变为已停止。该扩展位于工作目录的 `browser_extensions/window_helper/`，不进入 Profile，没有内容脚本，网页无法探测；每次启动通过扩展目录内的 `config.json` 下发新的一次性令牌。只开一个窗口中的部分标签或关闭多窗口中的一个不会触发。设置环境变量 `PROXY_BRIDGE_BROWSER_STOP_ON_LAST_WINDOW=0` 可关闭此行为；控制台只监听局域网地址（`--host` 为具体 IP）时也不会启用。Windows 与 Linux 上关闭最后一个窗口本身就会退出浏览器，不加载该扩展。
 - 实际指纹还会受内核版本和运行环境影响，不保证匿名性或无法被网站关联。
-- 使用代理时强制 `--webrtc-ip-handling-policy=disable_non_proxied_udp`，阻止非代理 UDP 候选。
+- 默认使用 `--webrtc-ip-handling-policy=disable_non_proxied_udp` 阻止非代理 UDP 候选，可在浏览器配置的「时区与语言」中按需调整 WebRTC 策略。
 
 ### 指纹内核版本
 
@@ -277,6 +278,7 @@ Proxy Bridge console: http://127.0.0.1:8787/#token=...
 | `PROXY_BRIDGE_FP_CHROMIUM` | 手动指定指纹 Chromium 可执行文件；设置后始终作为默认内核，浏览器配置中固定的其他版本仍按各自版本启动 |
 | `PROXY_BRIDGE_BUNDLED_DIR` | 离线包目录，内含 `sing-box/`、`xray/`、`fingerprint-chromium/` 子目录及官方安装包；未设置时查找程序资源目录下的 `bundled/`（macOS App 为 `Contents/Resources/bridge/bundled`）以及 Windows 可执行文件旁的 `bundled\`。对应组件未安装时首次启动自动从这里安装 |
 | `PROXY_BRIDGE_BROWSER_STOP_ON_LAST_WINDOW` | 仅 macOS：默认开启，关闭浏览器最后一个窗口后自动停止该浏览器；设为 `0` / `false` / `off` 时保持 Chromium 的 Dock 驻留行为 |
+| `PROXY_BRIDGE_BROWSER_GOOGLE_SEARCH_EXTENSION` | 默认开启（`1`），加载内置 Google 搜索扩展以在 Ungoogled Chromium 中提供 Google 地址栏搜索；设为 `0` / `false` / `no` / `off` 时不加载（若同时关闭窗口助手且未勾选自定义扩展，启动命令行将完全不含 `--load-extension`） |
 | `PROXY_BRIDGE_PAYLOAD_DISABLED` | 设为 `1` 时忽略软件更新安装的后端载荷，使用 App / exe 内置后端；其他更新相关变量见[软件更新](#软件更新) |
 
 说明：

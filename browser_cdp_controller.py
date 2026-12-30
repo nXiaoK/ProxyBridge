@@ -16,6 +16,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import random
 import re
 import socket
 import struct
@@ -532,8 +533,10 @@ class CdpBrowserClient:
         self._load_events: dict[str, float] = {}
         self._dom_ready_events: dict[str, float] = {}
         self._event_cond = threading.Condition(self._state_lock)
-        # sessionId -> Console / Exception 环形缓存
+        # sessionId -> Console / Exception 环形缓存（仅在显式开启 Runtime 域后采集）
         self._console_logs: dict[str, deque[dict[str, Any]]] = {}
+        # 已显式启用 Runtime.enable 的 sessionId 集合；默认关闭以规避 CDP Runtime 检测。
+        self._runtime_enabled_sessions: set[str] = set()
         self._active_target_id: str = ""
         self._last_mouse_pos: tuple[float, float] = (0.0, 0.0)
 
@@ -679,6 +682,7 @@ class CdpBrowserClient:
                 self._isolated_worlds.pop(detached_sid, None)
                 self._pending_dialogs.pop(detached_sid, None)
                 self._console_logs.pop(detached_sid, None)
+                self._runtime_enabled_sessions.discard(detached_sid)
             elif method == "Target.targetDestroyed":
                 tid = str(params.get("targetId") or "")
                 removed_sid = self._target_sessions.pop(tid, "")
@@ -686,6 +690,7 @@ class CdpBrowserClient:
                     self._isolated_worlds.pop(removed_sid, None)
                     self._pending_dialogs.pop(removed_sid, None)
                     self._console_logs.pop(removed_sid, None)
+                    self._runtime_enabled_sessions.discard(removed_sid)
                 if self._active_target_id == tid:
                     self._active_target_id = ""
             elif method == "Runtime.consoleAPICalled" and sid:
@@ -722,6 +727,7 @@ class CdpBrowserClient:
             self._target_sessions.clear()
             self._isolated_worlds.clear()
             self._pending_dialogs.clear()
+            self._runtime_enabled_sessions.clear()
             self._event_cond.notify_all()
         if sock is not None:
             try:
@@ -824,8 +830,18 @@ class CdpBrowserClient:
             pages[0]["active"] = True
         return pages
 
-    def ensure_page_session(self, target_id: str | None = None) -> tuple[str, str]:
-        """确保已附着到指定（或当前活动）页面标签页，返回 (target_id, session_id)。"""
+    def ensure_page_session(
+        self,
+        target_id: str | None = None,
+        *,
+        enable_runtime: bool = False,
+    ) -> tuple[str, str]:
+        """确保已附着到指定（或当前活动）页面标签页，返回 (target_id, session_id)。
+
+        默认仅启用 Page 与 DOM 事件域，不主动调用 Runtime.enable，避免触发反爬站点对
+        CDP Runtime 域（如 Error.stack / console 序列化侧信道）的检测；调用方若确实需要
+        捕获控制台日志，可显式传入 enable_runtime=True。
+        """
         tabs = self.list_tabs()
         chosen_id = str(target_id or "").strip()
         if chosen_id:
@@ -848,6 +864,8 @@ class CdpBrowserClient:
             existing_sid = self._target_sessions.get(chosen_id, "")
             self._active_target_id = chosen_id
         if existing_sid:
+            if enable_runtime:
+                self.enable_runtime_logging(existing_sid)
             return chosen_id, existing_sid
 
         attached = self.call("Target.attachToTarget", {"targetId": chosen_id, "flatten": True})
@@ -857,13 +875,27 @@ class CdpBrowserClient:
         with self._state_lock:
             self._target_sessions[chosen_id] = sid
             self._active_target_id = chosen_id
-        # 启用页面事件域，确保弹窗、加载完成和 Console 异常可被实时捕获。
-        for domain in ("Page.enable", "Runtime.enable", "DOM.enable"):
+        # 仅启用弹窗/导航所需的 Page 域与 DOM 域；隔离世界失效由 Page.frameNavigated 驱动，无需 Runtime.enable。
+        for domain in ("Page.enable", "DOM.enable"):
             try:
                 self.call(domain, {}, session_id=sid, timeout=5.0)
             except CdpError:
                 pass
+        if enable_runtime:
+            self.enable_runtime_logging(sid)
         return chosen_id, sid
+
+    def enable_runtime_logging(self, session_id: str) -> None:
+        """按需开启 Runtime 事件域以捕获 Console/Exception 日志。"""
+        with self._state_lock:
+            if session_id in self._runtime_enabled_sessions:
+                return
+        try:
+            self.call("Runtime.enable", {}, session_id=session_id, timeout=5.0)
+        except CdpError:
+            return
+        with self._state_lock:
+            self._runtime_enabled_sessions.add(session_id)
 
     def _require_no_blocking_dialog(self, session_id: str) -> None:
         with self._state_lock:
@@ -1000,13 +1032,9 @@ class CdpBrowserClient:
         content_width = int(round(float(css_content.get("width") or width)))
         content_height = int(round(float(css_content.get("height") or height)))
         try:
-            dpr_res = self.call(
-                "Runtime.evaluate",
-                {"expression": "Number(window.devicePixelRatio) || 1", "returnByValue": True},
-                session_id=session_id,
-                timeout=5.0,
-            )
-            dpr = float(((dpr_res.get("result") or {}).get("value")) or 1.0)
+            # 在隔离世界中读取 devicePixelRatio，避免在页面主世界直接调用 Runtime.evaluate。
+            dpr_val = self._eval_isolated(session_id, "Number(window.devicePixelRatio) || 1", timeout=5.0)
+            dpr = float(dpr_val or 1.0)
         except Exception:
             dpr = 1.0
         if not (0.25 <= dpr <= 8.0):
@@ -1276,6 +1304,7 @@ class CdpBrowserClient:
         button: str = "left",
         click_count: int = 1,
         modifiers: list[str] | None = None,
+        hold_ms: int | None = None,
     ) -> dict[str, Any]:
         btn = str(button or "left").strip().lower()
         if btn not in {"left", "right", "middle"}:
@@ -1303,6 +1332,10 @@ class CdpBrowserClient:
                 },
                 session_id=sid,
             )
+            # 模拟真实鼠标按下到抬起的短暂按压时长，避免 0ms 瞬发点击触发交互行为风控。
+            pause_ms = random.randint(25, 65) if hold_ms is None else max(0, min(int(hold_ms), 500))
+            if pause_ms > 0:
+                time.sleep(pause_ms / 1000.0)
             self.call(
                 "Input.dispatchMouseEvent",
                 {
@@ -1315,6 +1348,8 @@ class CdpBrowserClient:
                 },
                 session_id=sid,
             )
+            if index < clicks and (hold_ms is None or hold_ms > 0):
+                time.sleep(random.randint(35, 75) / 1000.0)
         self._last_mouse_pos = (cx, cy)
         summary = self.get_page_summary(sid)
         return {
